@@ -107,6 +107,9 @@ pub struct GuiActionParams {
     /// Scroll delta in pixels for `scroll` (negative = down, positive = up; default: -700 = ~1 viewport).
     #[serde(default)]
     pub delta_y: Option<i32>,
+    /// When true, bypasses L2 AXPress/InvokePattern and dispatches L3 cursor-restoring mouse click directly at the element's center (helpful for Shadow-DOM web elements like Reddit).
+    #[serde(default)]
+    pub force_mouse: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -449,6 +452,7 @@ impl CueMcpServer {
             text: params.text,
             key: params.key,
             delta_y: params.delta_y,
+            force_mouse: params.force_mouse,
         };
 
         // Tier-3 global serial lock protects real mouse/keyboard interactions

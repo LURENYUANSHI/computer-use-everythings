@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -459,22 +460,40 @@ struct WalkCtx<'a> {
     query: Option<&'a str>,
     max_depth: usize,
     max_nodes: usize,
-    counter: usize,
+    visit_budget: usize,
+    next_id: &'a AtomicUsize,
     nodes: Vec<UiNode>,
     cache: Vec<(String, CachedAxElement)>,
     seen_pos: HashMap<(String, i32, i32), usize>,
 }
 
-unsafe fn find_first_web_area(el: AXUIElementRef, depth: usize) -> Option<CfOwned> {
-    if depth > 10 {
+unsafe fn find_first_web_area(
+    el: AXUIElementRef,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<CfOwned> {
+    if depth > 8 || *budget == 0 {
         return None;
     }
-    if ax_attr_string(el, "AXRole").as_deref() == Some("AXWebArea") {
+    *budget -= 1;
+
+    let role = ax_attr_string(el, "AXRole").unwrap_or_default();
+    if role == "AXWebArea" {
         CFRetain(el);
         return Some(CfOwned(el));
     }
-    for child in ax_children(el) {
-        if let Some(found) = find_first_web_area(child.as_ptr(), depth + 1) {
+    // Never descend into giant tables/lists/toolbars when probing for an AXWebArea
+    if matches!(
+        role.as_str(),
+        "AXTable" | "AXOutline" | "AXList" | "AXToolbar" | "AXMenuBar" | "AXTabGroup"
+    ) {
+        return None;
+    }
+    for child in ax_children(el).into_iter().take(16) {
+        if *budget == 0 {
+            break;
+        }
+        if let Some(found) = find_first_web_area(child.as_ptr(), depth + 1, budget) {
             return Some(found);
         }
     }
@@ -482,9 +501,10 @@ unsafe fn find_first_web_area(el: AXUIElementRef, depth: usize) -> Option<CfOwne
 }
 
 unsafe fn walk_ax_elements(el: AXUIElementRef, depth: usize, ctx: &mut WalkCtx<'_>) {
-    if ctx.nodes.len() >= ctx.max_nodes || depth > ctx.max_depth {
+    if ctx.nodes.len() >= ctx.max_nodes || depth > ctx.max_depth || ctx.visit_budget == 0 {
         return;
     }
+    ctx.visit_budget -= 1;
 
     let role = ax_attr_string(el, "AXRole").unwrap_or_else(|| "AXUnknown".into());
     let label = ax_label(el);
@@ -501,48 +521,57 @@ unsafe fn walk_ax_elements(el: AXUIElementRef, depth: usize, ctx: &mut WalkCtx<'
         .unwrap_or(true);
 
     if matches_query && has_valid_bounds && !label.is_empty() {
-        // Deduplicate overlapping nodes with identical text (e.g. AXHeading + AXLink + AXStaticText)
-        // while keeping the highest-interactivity role (AXLink / AXButton > AXHeading > AXStaticText).
-        let (bx, by) = bounds
-            .as_ref()
-            .map(|b| (b.x / 8, b.y / 8))
-            .unwrap_or((0, 0));
-        let dedup_key = (label.clone(), bx, by);
+        // Skip redundant AXStaticText that is already a substring of the immediately preceding node
+        let redundant_subtext = role == "AXStaticText"
+            && ctx
+                .nodes
+                .last()
+                .is_some_and(|prev| prev.name.contains(&label));
 
-        if let Some(&existing_idx) = ctx.seen_pos.get(&dedup_key) {
-            if role_priority(&role) > role_priority(&ctx.nodes[existing_idx].role) {
-                ctx.nodes[existing_idx].role = role;
-                if bounds.is_some() {
-                    ctx.nodes[existing_idx].bounds = bounds.clone();
-                    ctx.cache[existing_idx].1.bounds = bounds;
+        if !redundant_subtext {
+            // Deduplicate overlapping nodes with identical text (e.g. AXHeading + AXLink + AXStaticText)
+            // while keeping the highest-interactivity role (AXLink / AXButton > AXHeading > AXStaticText).
+            let (bx, by) = bounds
+                .as_ref()
+                .map(|b| (b.x / 16, b.y / 16))
+                .unwrap_or((0, 0));
+            let dedup_key = (label.clone(), bx, by);
+
+            if let Some(&existing_idx) = ctx.seen_pos.get(&dedup_key) {
+                if role_priority(&role) > role_priority(&ctx.nodes[existing_idx].role) {
+                    ctx.nodes[existing_idx].role = role;
+                    if bounds.is_some() {
+                        ctx.nodes[existing_idx].bounds = bounds.clone();
+                        ctx.cache[existing_idx].1.bounds = bounds;
+                    }
                 }
+            } else {
+                let seq = ctx.next_id.fetch_add(1, Ordering::Relaxed);
+                let id = format!("ax-{seq}");
+                let idx = ctx.nodes.len();
+                ctx.seen_pos.insert(dedup_key, idx);
+                ctx.cache.push((
+                    id.clone(),
+                    CachedAxElement {
+                        pid: ctx.pid,
+                        name: label.clone(),
+                        bounds: bounds.clone(),
+                    },
+                ));
+                ctx.nodes.push(UiNode {
+                    element_id: id,
+                    role,
+                    name: label,
+                    value: None,
+                    bounds,
+                    children: vec![],
+                });
             }
-        } else {
-            let id = format!("ax-{}", ctx.counter);
-            ctx.counter += 1;
-            let idx = ctx.nodes.len();
-            ctx.seen_pos.insert(dedup_key, idx);
-            ctx.cache.push((
-                id.clone(),
-                CachedAxElement {
-                    pid: ctx.pid,
-                    name: label.clone(),
-                    bounds: bounds.clone(),
-                },
-            ));
-            ctx.nodes.push(UiNode {
-                element_id: id,
-                role,
-                name: label,
-                value: None,
-                bounds,
-                children: vec![],
-            });
         }
     }
 
-    for child in ax_children(el) {
-        if ctx.nodes.len() >= ctx.max_nodes {
+    for child in ax_children(el).into_iter().take(80) {
+        if ctx.nodes.len() >= ctx.max_nodes || ctx.visit_budget == 0 {
             break;
         }
         walk_ax_elements(child.as_ptr(), depth + 1, ctx);
@@ -826,6 +855,7 @@ fn post_scroll(x: f64, y: f64, delta_y: i32) {
 #[derive(Default)]
 pub struct MacOsDriver {
     cached_elements: Arc<Mutex<HashMap<String, CachedAxElement>>>,
+    next_id: Arc<AtomicUsize>,
 }
 
 impl MacOsDriver {
@@ -947,6 +977,7 @@ impl OsDriver for MacOsDriver {
         let depth_limit = max_depth.clamp(1, 35);
         let query_owned = query.map(ToString::to_string);
         let cache_arc = self.cached_elements.clone();
+        let next_id_arc = self.next_id.clone();
 
         let root_node = tokio::task::spawn_blocking(move || unsafe {
             let ax_app =
@@ -965,7 +996,8 @@ impl OsDriver for MacOsDriver {
                 query: query_owned.as_deref(),
                 max_depth: depth_limit,
                 max_nodes: 90,
-                counter: 0,
+                visit_budget: 750,
+                next_id: &next_id_arc,
                 nodes: Vec::new(),
                 cache: Vec::new(),
                 seen_pos: HashMap::new(),
@@ -978,10 +1010,13 @@ impl OsDriver for MacOsDriver {
                     for i in 0..count {
                         let win = CFArrayGetValueAtIndex(arr.as_ptr(), i);
                         if !win.is_null() {
-                            // Without a query filter, prioritize AXWebArea (actual page content) first
-                            // so Chrome's 50 tabs/bookmarks don't crowd out tweets/posts!
+                            // Without a query filter, probe quickly (max 80 visits) for an AXWebArea
+                            // so Chrome/Electron page content appears before tabs/bookmarks.
                             if !has_query {
-                                if let Some(web_area) = find_first_web_area(win, 0) {
+                                let mut probe_budget = 80usize;
+                                if let Some(web_area) =
+                                    find_first_web_area(win, 0, &mut probe_budget)
+                                {
                                     walk_ax_elements(web_area.as_ptr(), 0, &mut ctx);
                                     if ctx.nodes.len() >= 15 {
                                         continue;
@@ -995,7 +1030,12 @@ impl OsDriver for MacOsDriver {
             }
 
             if let Ok(mut guard) = cache_arc.lock() {
-                guard.clear();
+                // Only refresh cached elements belonging to THIS pid so parallel observe_screen
+                // calls on other apps never wipe each other's element IDs!
+                guard.retain(|_, v| v.pid != pid);
+                if guard.len() > 1500 {
+                    guard.clear();
+                }
                 for (id, item) in ctx.cache {
                     guard.insert(id, item);
                 }
@@ -1126,34 +1166,37 @@ impl OsDriver for MacOsDriver {
                 }
             };
 
-            // Layer 2: Try silent background AXPress / AXShowMenu first!
+            // Layer 2: Try silent background AXPress / AXShowMenu first (unless force_mouse=true)!
+            let force_mouse = req_clone.force_mouse.unwrap_or(false);
             if let Some((ref el, ref live_bounds, ref lbl)) = live_ax {
-                match req_clone.action {
-                    GuiActionKind::Click
-                        if unsafe {
-                            perform_ax_action_with_parent_fallback(el.as_ptr(), "AXPress")
-                        } =>
-                    {
-                        return Ok(GuiActionResult {
-                            executed: true,
-                            layer_used: "L2-macOS-AXPress".into(),
-                            detail: format!(
-                                "Invoked background AXPress on `{lbl}` (zero mouse/focus hijack)"
-                            ),
-                        });
+                if !force_mouse {
+                    match req_clone.action {
+                        GuiActionKind::Click
+                            if unsafe {
+                                perform_ax_action_with_parent_fallback(el.as_ptr(), "AXPress")
+                            } =>
+                        {
+                            return Ok(GuiActionResult {
+                                executed: true,
+                                layer_used: "L2-macOS-AXPress".into(),
+                                detail: format!(
+                                    "Invoked background AXPress on `{lbl}` (zero mouse/focus hijack)"
+                                ),
+                            });
+                        }
+                        GuiActionKind::RightClick
+                            if unsafe {
+                                perform_ax_action_with_parent_fallback(el.as_ptr(), "AXShowMenu")
+                            } =>
+                        {
+                            return Ok(GuiActionResult {
+                                executed: true,
+                                layer_used: "L2-macOS-AXShowMenu".into(),
+                                detail: format!("Invoked background AXShowMenu on `{lbl}`"),
+                            });
+                        }
+                        _ => {}
                     }
-                    GuiActionKind::RightClick
-                        if unsafe {
-                            perform_ax_action_with_parent_fallback(el.as_ptr(), "AXShowMenu")
-                        } =>
-                    {
-                        return Ok(GuiActionResult {
-                            executed: true,
-                            layer_used: "L2-macOS-AXShowMenu".into(),
-                            detail: format!("Invoked background AXShowMenu on `{lbl}`"),
-                        });
-                    }
-                    _ => {}
                 }
 
                 // Fallback to L3 CGEvent at live element's exact center

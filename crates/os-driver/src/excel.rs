@@ -82,14 +82,40 @@ pub async fn read_workbook_offline(
         let range = workbook
             .worksheet_range(&target_sheet)
             .with_context(|| format!("failed to read sheet `{target_sheet}`"))?;
+        let formula_range = workbook.worksheet_formula(&target_sheet).ok();
 
-        let (total_rows, total_cols) = range.get_size();
+        let (v_rows, v_cols) = range.get_size();
+        let (v_start_r, v_start_c) = range.start().unwrap_or((0, 0));
+        let (f_end_r, f_end_c) = formula_range
+            .as_ref()
+            .and_then(|fr| fr.end())
+            .map(|(r, c)| (r as usize + 1, c as usize + 1))
+            .unwrap_or((0, 0));
+
+        let total_rows = ((v_start_r as usize) + v_rows).max(f_end_r);
+        let total_cols = ((v_start_c as usize) + v_cols).max(f_end_c);
         let limit = max_rows.clamp(1, 2000);
         let truncated = total_rows > limit;
 
         let mut rows = Vec::with_capacity(total_rows.min(limit));
-        for row in range.rows().take(limit) {
-            let cells: Vec<String> = row.iter().map(|c| c.to_string()).collect();
+        for abs_r in 0..total_rows.min(limit) {
+            let mut cells = Vec::with_capacity(total_cols);
+            for abs_c in 0..total_cols {
+                let mut val = range
+                    .get_value((abs_r as u32, abs_c as u32))
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                if val.is_empty() {
+                    if let Some(ref fr) = formula_range {
+                        if let Some(f) = fr.get_value((abs_r as u32, abs_c as u32)) {
+                            if !f.is_empty() {
+                                val = format!("={}", f.trim_start_matches('='));
+                            }
+                        }
+                    }
+                }
+                cells.push(val);
+            }
             rows.push(cells);
         }
 
@@ -424,6 +450,7 @@ mod tests {
         assert_eq!(r.rows[0][0], "Item");
         assert_eq!(r.rows[1][0], "Rust MCP");
         assert_eq!(r.rows[1][1], "99");
+        assert_eq!(r.rows[2][1], "=B2*1");
 
         // Edit an existing cell without recreating
         let w2 = write_workbook_offline(

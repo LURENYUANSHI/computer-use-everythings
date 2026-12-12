@@ -129,6 +129,10 @@ pub struct GuiActionRequest {
     /// Scroll delta in pixels (negative = scroll down, positive = scroll up; default: -700).
     #[serde(default)]
     pub delta_y: Option<i32>,
+    /// When true, bypasses L2 AXPress/InvokePattern and dispatches L3 cursor-restoring mouse click
+    /// directly at the resolved element's center (useful for Shadow-DOM web controls).
+    #[serde(default)]
+    pub force_mouse: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

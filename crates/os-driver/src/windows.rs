@@ -583,8 +583,10 @@ impl OsDriver for WindowsDriver {
                 .clone()
                 .or_else(|| cached.as_ref().map(|c| c.name.clone()));
 
-            // Layer 2: Try native UIA InvokePattern / ValuePattern first (100% background, zero focus steal!)
-            if let Some(ref search) = needle {
+            // Layer 2: Try native UIA InvokePattern / ValuePattern first (unless force_mouse=true)
+            let force_mouse = req_clone.force_mouse.unwrap_or(false);
+            if !force_mouse {
+                if let Some(ref search) = needle {
                 if let Ok(automation) = UIAutomation::new() {
                     if let (Ok(walker), Ok(scope)) = (
                         automation.get_control_view_walker(),
@@ -626,8 +628,10 @@ impl OsDriver for WindowsDriver {
                     }
                 }
             }
+            }
 
             // Layer 2b: Silent Win32 PostMessageW fallback for background text/click on target window
+            if !force_mouse {
             if let Some(ref app_name) = target_app {
                 if let Some((hwnd, info)) = find_window_hwnd(app_name) {
                     if matches!(req_clone.action, GuiActionKind::TypeText) {
@@ -664,6 +668,7 @@ impl OsDriver for WindowsDriver {
                         }
                     }
                 }
+            }
             }
 
             // Layer 3: SendInput cursor-restoring fallback
