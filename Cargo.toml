@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/os-driver",
+    "crates/cdp-agent",
+    "crates/im-gateway",
+    "crates/mcp-server",
+    "crates/desktop-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/LURENYUANSHI/computer-use-everythings"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+chromiumoxide = "0.9"
+clap = { version = "4", features = ["derive"] }
+dashmap = "6.2"
+futures = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp = { version = "3.13", features = ["server", "macros", "schemars", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+cue-os-driver = { path = "crates/os-driver" }
+cue-cdp-agent = { path = "crates/cdp-agent" }
+cue-im-gateway = { path = "crates/im-gateway" }

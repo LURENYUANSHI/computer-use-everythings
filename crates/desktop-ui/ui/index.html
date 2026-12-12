@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>computer-use-everythings — Setup Wizard</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>computer-use-everythings</h1>
+      <p class="subtitle">Host-Level GUI Meta-Orchestrator MCP · Non-Sandboxed · Focus-Free · Concurrent</p>
+    </div>
+    <button id="kill-switch-btn" class="btn-danger" title="Abort all active tasks immediately">
+      EMERGENCY STOP
+    </button>
+  </header>
+
+  <main class="container">
+    <nav class="stepper">
+      <button class="step active" data-step="1">1. Permissions</button>
+      <button class="step" data-step="2">2. Launch &amp; Scan CDP Apps</button>
+      <button class="step" data-step="3">3. Write MCP Config</button>
+    </nav>
+
+    <section id="panel-1" class="card">
+      <h2>Step 1 — Host Permission Diagnostics</h2>
+      <p class="muted">L1 CDP orchestration works with zero extra OS permissions. Grant Accessibility permission for L2 native window/control automation.</p>
+      <button id="btn-check-perms" class="btn-primary">Run Permission Check</button>
+      <pre id="perm-output" class="console">Click "Run Permission Check" to inspect this host.</pre>
+    </section>
+
+    <section id="panel-2" class="card hidden">
+      <h2>Step 2 — Launch AI Desktop Clients with CDP</h2>
+      <p class="muted">Start Electron/Chromium AI apps with a local debugging port so sub-agents can receive prompts silently without stealing your mouse or clipboard.</p>
+      <div class="grid">
+        <button class="btn-secondary launch-btn" data-app="Antigravity" data-port="9222">Launch Antigravity (:9222)</button>
+        <button class="btn-secondary launch-btn" data-app="Claude" data-port="9223">Launch Claude Desktop (:9223)</button>
+        <button class="btn-secondary launch-btn" data-app="Cursor" data-port="9224">Launch Cursor (:9224)</button>
+        <button class="btn-secondary launch-btn" data-app="Google Chrome" data-port="9225">Launch Chrome (:9225)</button>
+      </div>
+      <div class="row">
+        <button id="btn-scan-cdp" class="btn-primary">Scan Active CDP Targets</button>
+      </div>
+      <pre id="cdp-output" class="console">No scan run yet.</pre>
+    </section>
+
+    <section id="panel-3" class="card hidden">
+      <h2>Step 3 — One-Click MCP Configuration</h2>
+      <p class="muted">Register <code>cue-mcp</code> in your Leader Agent's MCP configuration file.</p>
+      <label class="field">
+        <span>Path to <code>cue-mcp</code> binary</span>
+        <input id="binary-path" type="text" value="./target/release/cue-mcp" />
+      </label>
+      <div class="grid">
+        <button class="btn-primary config-btn" data-client="antigravity">Write Antigravity MCP Config</button>
+        <button class="btn-primary config-btn" data-client="claude-desktop">Write Claude Desktop Config</button>
+        <button class="btn-primary config-btn" data-client="cursor">Write Cursor MCP Config</button>
+      </div>
+      <pre id="config-output" class="console">Select a client above to preview/write configuration.</pre>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

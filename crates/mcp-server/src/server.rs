@@ -1,0 +1,374 @@
+use std::sync::Arc;
+
+use cue_cdp_agent::{DispatchRequest, SubAgentOrchestrator};
+use cue_os_driver::{GuiActionKind, GuiActionRequest, NormalizedPoint, ObserveMode, OsDriver};
+use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::concurrency::ConcurrencyManager;
+use crate::safety::SafetyGuard;
+
+#[derive(Clone)]
+pub struct CueMcpServer {
+    pub os_driver: Arc<dyn OsDriver>,
+    pub orchestrator: SubAgentOrchestrator,
+    pub locks: ConcurrencyManager,
+    pub safety: SafetyGuard,
+}
+
+impl CueMcpServer {
+    pub fn new(os_driver: Arc<dyn OsDriver>, safety: SafetyGuard) -> Self {
+        Self {
+            os_driver,
+            orchestrator: SubAgentOrchestrator::new(),
+            locks: ConcurrencyManager::new(),
+            safety,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExecCommandParams {
+    /// Shell command to execute on the host machine (L1 lock-free layer).
+    pub command: String,
+    /// Optional working directory.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Execution timeout in milliseconds (default: 30000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WindowControlParams {
+    /// Operation: "list", "launch", "focus", or "close".
+    pub action: String,
+    /// Target application name, path, or window title (required for launch/focus/close).
+    #[serde(default)]
+    pub app: Option<String>,
+    /// Optional `--remote-debugging-port` when launching an Electron/Chromium AI desktop app.
+    #[serde(default)]
+    pub cdp_port: Option<u16>,
+    /// Extra CLI arguments forwarded on `launch`.
+    #[serde(default)]
+    pub extra_args: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ObserveScreenParams {
+    /// Observation mode: "tree" (default, low-token AX JSON), "vision", or "hybrid".
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Optional target application name to scope the observation.
+    #[serde(default)]
+    pub target_app: Option<String>,
+    /// Maximum Accessibility tree traversal depth (1..=5, default: 3).
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GuiActionParams {
+    /// Action kind: "click", "double_click", "right_click", "type_text", "key_press", or "scroll".
+    pub action: String,
+    /// Optional target application name.
+    #[serde(default)]
+    pub target_app: Option<String>,
+    /// Preferred L2 Accessibility element ID from `observe_screen`.
+    #[serde(default)]
+    pub element_id: Option<String>,
+    /// Optional normalized X coordinate in `0..=1000` (HiDPI-safe).
+    #[serde(default)]
+    pub x_norm: Option<f64>,
+    /// Optional normalized Y coordinate in `0..=1000` (HiDPI-safe).
+    #[serde(default)]
+    pub y_norm: Option<f64>,
+    /// Text to type (for `type_text`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Key name (for `key_press`).
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListCdpTargetsParams {
+    /// Optional explicit list of local ports to probe (defaults to CUE_CDP_PORTS or 9222..=9229).
+    #[serde(default)]
+    pub ports: Option<Vec<u16>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DispatchTaskParams {
+    /// Target CDP ID from `list_cdp_targets` (e.g. "9222:PAGE_ID"), port ("9222"), or profile ("antigravity", "claude-desktop").
+    pub target_id: String,
+    /// Prompt text to inject silently into the AI desktop sub-agent (never uses OS clipboard).
+    pub prompt: String,
+    /// Optional app profile override ("antigravity", "claude-desktop", "cursor", "chatgpt", "generic-electron").
+    #[serde(default)]
+    pub profile_override: Option<String>,
+    /// Maximum wait timeout in milliseconds (default: 120000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WaitTasksParams {
+    /// List of `task_id`s returned by `dispatch_task` to await concurrently.
+    pub task_ids: Vec<String>,
+    /// Maximum wait timeout in milliseconds (default: 120000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct KillSwitchParams {
+    /// Action: "status" (default), "trigger" (emergency stop all tasks), or "reset".
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Optional reason recorded when triggering the kill switch.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[tool_router(server_handler)]
+impl CueMcpServer {
+    #[tool(
+        description = "L1 Lock-Free Shell Execution. Runs a command directly on the host OS with timeout, SafetyGuard high-risk interception, and Global Kill Switch cancellation."
+    )]
+    async fn exec_command(&self, Parameters(params): Parameters<ExecCommandParams>) -> String {
+        if let Err(blocked) = self.safety.authorize_command(&params.command).await {
+            return json!({ "ok": false, "blocked": true, "error": blocked }).to_string();
+        }
+
+        let token = self.safety.child_token();
+        let timeout_ms = params.timeout_ms.unwrap_or(30_000).clamp(1_000, 600_000);
+
+        match self
+            .os_driver
+            .exec_command(&params.command, params.cwd.as_deref(), timeout_ms, token)
+            .await
+        {
+            Ok(res) => json!({ "ok": res.exit_code == 0, "result": res }).to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }
+
+    #[tool(
+        description = "L1/L2 Window Control. List visible host windows, launch an app (optionally with `--remote-debugging-port` for silent CDP control), focus, or close a window."
+    )]
+    async fn window_control(&self, Parameters(params): Parameters<WindowControlParams>) -> String {
+        if self.safety.is_killed() {
+            return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
+        }
+
+        match params.action.to_lowercase().as_str() {
+            "list" => match self.os_driver.list_windows().await {
+                Ok(windows) => json!({ "ok": true, "windows": windows }).to_string(),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+            },
+            "launch" => {
+                let Some(app) = params.app.as_deref() else {
+                    return json!({ "ok": false, "error": "`app` is required for launch" }).to_string();
+                };
+                let _guard = self.locks.lock_app(app).await;
+                let extra = params.extra_args.unwrap_or_default();
+                match self.os_driver.launch_app(app, params.cdp_port, &extra).await {
+                    Ok(res) => json!({ "ok": true, "launched": res }).to_string(),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+                }
+            }
+            "focus" => {
+                let Some(app) = params.app.as_deref() else {
+                    return json!({ "ok": false, "error": "`app` is required for focus" }).to_string();
+                };
+                // Foreground focus switching uses the Tier-3 global lock
+                let _guard = self.locks.lock_global_input().await;
+                match self.os_driver.focus_window(app).await {
+                    Ok(msg) => json!({ "ok": true, "detail": msg }).to_string(),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+                }
+            }
+            "close" => {
+                let Some(app) = params.app.as_deref() else {
+                    return json!({ "ok": false, "error": "`app` is required for close" }).to_string();
+                };
+                let _guard = self.locks.lock_app(app).await;
+                match self.os_driver.close_window(app).await {
+                    Ok(msg) => json!({ "ok": true, "detail": msg }).to_string(),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+                }
+            }
+            other => json!({
+                "ok": false,
+                "error": format!("unsupported action `{other}`; expected list, launch, focus, or close")
+            })
+            .to_string(),
+        }
+    }
+
+    #[tool(
+        description = "L2/L3 Screen Observation. Defaults to `tree` (compact OS Accessibility JSON to minimize tokens); also supports `vision` and `hybrid`."
+    )]
+    async fn observe_screen(&self, Parameters(params): Parameters<ObserveScreenParams>) -> String {
+        if self.safety.is_killed() {
+            return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
+        }
+
+        let mode = match params
+            .mode
+            .as_deref()
+            .unwrap_or("tree")
+            .to_lowercase()
+            .as_str()
+        {
+            "vision" => ObserveMode::Vision,
+            "hybrid" => ObserveMode::Hybrid,
+            _ => ObserveMode::Tree,
+        };
+        let depth = params.max_depth.unwrap_or(3).clamp(1, 5);
+
+        let _app_guard = match params.target_app.as_deref() {
+            Some(app) => Some(self.locks.lock_app(app).await),
+            None => None,
+        };
+
+        match self
+            .os_driver
+            .observe_screen(mode, params.target_app.as_deref(), depth)
+            .await
+        {
+            Ok(obs) => json!({ "ok": true, "observation": obs }).to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }
+
+    #[tool(
+        description = "L2/L3 Unified GUI Action (Tier-3 globally serialized). Prefers `element_id` from Accessibility tree, or accepts HiDPI-safe `0..=1000` normalized coordinates (`x_norm`, `y_norm`)."
+    )]
+    async fn gui_action(&self, Parameters(params): Parameters<GuiActionParams>) -> String {
+        if self.safety.is_killed() {
+            return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
+        }
+
+        let action = match params.action.to_lowercase().as_str() {
+            "click" => GuiActionKind::Click,
+            "double_click" => GuiActionKind::DoubleClick,
+            "right_click" => GuiActionKind::RightClick,
+            "type_text" => GuiActionKind::TypeText,
+            "key_press" => GuiActionKind::KeyPress,
+            "scroll" => GuiActionKind::Scroll,
+            other => {
+                return json!({ "ok": false, "error": format!("unknown gui_action `{other}`") })
+                    .to_string();
+            }
+        };
+
+        let point = match (params.x_norm, params.y_norm) {
+            (Some(x), Some(y)) => match NormalizedPoint::new(x, y) {
+                Ok(p) => Some(p),
+                Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+            },
+            _ => None,
+        };
+
+        let req = GuiActionRequest {
+            action,
+            target_app: params.target_app,
+            element_id: params.element_id,
+            point,
+            text: params.text,
+            key: params.key,
+        };
+
+        // Tier-3 global serial lock protects real mouse/keyboard interactions
+        let _global_guard = self.locks.lock_global_input().await;
+
+        match self.os_driver.gui_action(&req).await {
+            Ok(res) => json!({ "ok": true, "result": res }).to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }
+
+    #[tool(
+        description = "L1 CDP Discovery. Scans local debugging ports (default 9222..=9229) to find running AI desktop apps (Antigravity, Claude Desktop, Cursor, ChatGPT, Electron) ready for silent background orchestration."
+    )]
+    async fn list_cdp_targets(
+        &self,
+        Parameters(params): Parameters<ListCdpTargetsParams>,
+    ) -> String {
+        let targets = self.orchestrator.discover(params.ports.as_deref()).await;
+        json!({
+            "ok": true,
+            "count": targets.len(),
+            "targets": targets,
+            "hint": if targets.is_empty() {
+                "No CDP targets found. Launch apps with `--remote-debugging-port=9222` (see install.md)."
+            } else {
+                "Use `target_id` with `dispatch_task` to run concurrent background sub-agent prompts."
+            }
+        })
+        .to_string()
+    }
+
+    #[tool(
+        description = "L1 Async Sub-Agent Dispatch. Silently injects a prompt into a CDP-enabled AI desktop app (no focus hijack, no clipboard) and immediately returns a `task_id`. Call `dispatch_task` multiple times across different windows, then collect all replies concurrently with `wait_tasks`."
+    )]
+    async fn dispatch_task(&self, Parameters(params): Parameters<DispatchTaskParams>) -> String {
+        let token = self.safety.child_token();
+        let req = DispatchRequest {
+            target_id: params.target_id,
+            prompt: params.prompt,
+            profile_override: params.profile_override,
+            timeout_ms: params.timeout_ms.unwrap_or(120_000),
+        };
+
+        match self.orchestrator.dispatch_task(req, token).await {
+            Ok(receipt) => json!({ "ok": true, "receipt": receipt }).to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }
+
+    #[tool(
+        description = "L1 Concurrent Sub-Agent Join. Concurrently awaits one or more `task_id`s from `dispatch_task` through the Generating -> Stabilizing -> Completed state machine and returns their full Markdown replies."
+    )]
+    async fn wait_tasks(&self, Parameters(params): Parameters<WaitTasksParams>) -> String {
+        let token = self.safety.child_token();
+        let timeout_ms = params.timeout_ms.unwrap_or(120_000).clamp(1_000, 600_000);
+        let results = self
+            .orchestrator
+            .wait_tasks(&params.task_ids, timeout_ms, token)
+            .await;
+
+        json!({
+            "ok": true,
+            "completed_count": results.iter().filter(|t| t.state == cue_cdp_agent::TaskState::Completed).count(),
+            "tasks": results
+        })
+        .to_string()
+    }
+
+    #[tool(
+        description = "Global Emergency Brake (Kill Switch). Query status, trigger immediate cancellation of all running shell commands and background sub-agent tasks via CancellationToken, or reset after inspection."
+    )]
+    async fn kill_switch(&self, Parameters(params): Parameters<KillSwitchParams>) -> String {
+        let action = params.action.as_deref().unwrap_or("status").to_lowercase();
+        let status = match action.as_str() {
+            "trigger" | "stop" | "abort" => self.safety.trigger_kill(
+                params
+                    .reason
+                    .unwrap_or_else(|| "triggered via MCP tool".into()),
+            ),
+            "reset" | "resume" => self.safety.reset_kill(),
+            _ => self.safety.status(),
+        };
+        json!({
+            "ok": true,
+            "kill_switch": status,
+            "active_tasks": self.orchestrator.list_tasks().len(),
+            "tracked_app_locks": self.locks.tracked_app_locks()
+        })
+        .to_string()
+    }
+}

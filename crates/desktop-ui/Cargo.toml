@@ -1,0 +1,20 @@
+[package]
+name = "cue-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight Tauri v2 onboarding wizard, CDP app launcher, and task monitor for computer-use-everythings"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+cue-cdp-agent.workspace = true
+cue-os-driver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tracing.workspace = true

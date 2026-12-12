@@ -1,0 +1,18 @@
+[package]
+name = "cue-im-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight IM gateway plugin (Feishu/Lark WebSocket, Telegram) for mobile command dispatch and high-risk approval cards"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

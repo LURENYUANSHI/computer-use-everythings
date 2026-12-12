@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Tauri / Node
+node_modules/
+dist/
+crates/desktop-ui/gen/
+*.dmg
+*.app
+*.msi
+*.exe
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local secrets & logs
+.env
+.env.local
+*.log

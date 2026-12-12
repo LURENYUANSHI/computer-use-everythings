@@ -1,0 +1,17 @@
+[package]
+name = "cue-os-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform host OS driver (L1 shell/process, L2 Accessibility/UIA, L3 GUI input) for computer-use-everythings"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

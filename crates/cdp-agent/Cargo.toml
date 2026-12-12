@@ -1,0 +1,22 @@
+[package]
+name = "cue-cdp-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lock-free CDP Sub-agent orchestrator and lifecycle state machine for Electron/Chromium AI desktop apps"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+chromiumoxide.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
