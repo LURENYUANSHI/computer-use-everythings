@@ -100,6 +100,7 @@ open -a "Claude" --args --remote-debugging-port=9223
 | `window_control` | L1/L2 | 应用级串行 | 列举窗口、拉起应用（支持自动附带 `--remote-debugging-port`）、聚焦或关闭窗口。 |
 | `observe_screen` | L2/L3 | 应用/全局 | 观测界面状态，默认返回精简无障碍树 JSON（`tree`，省 Token），支持 `vision` / `hybrid`。 |
 | `gui_action` | L2/L3 | 全局串行 | 统一键鼠与控件操作，优先按 `element_id` 触发，兜底使用 `0~1000` 归一化坐标。 |
+| `excel_control` | L1/L2 | 无锁 / 文件级 / 应用级 | 离线读写 `.xlsx`/`.xls`/`.ods`（`calamine` + `umya-spreadsheet` 支持公式），并支持实时操控运行中的 Microsoft Excel（macOS AppleScript / Windows COM）。 |
 | `kill_switch` | 核心 | 即时生效 | 查询、触发或重置全局紧急刹车（`CancellationToken`），瞬间终止全部运行任务。 |
 
 ---
@@ -131,10 +132,11 @@ computer-use-everythings/
   - `SafetyGuard` 高危命令风控拦截 + 全局 `CancellationToken` 紧急刹车
   - `cdp-agent` 本地扫描发现与多窗口并发 `dispatch_task` / `wait_tasks` 状态机
   - Tauri 三步引导向导 UI + 面向 AI 的 `install.md`
-- [ ] **v0.2 深度系统无障碍与办公软件适配**
-  - macOS 原生 `AXUIElement` / `AXPress` 后台树遍历与无焦点点击
-  - Windows 原生 `UIA` (`InvokePattern` / `ValuePattern`) + `PostMessage` + 隐藏桌面 (`CreateDesktop`)
-  - Excel 实时操控（Win COM / macOS JXA）+ 离线读写（`calamine` / `umya-spreadsheet`）
+- [x] **v0.2 深度系统无障碍、Excel 办公与 Streamable HTTP**
+  - macOS 原生 `AXUIElement` / `AXPress` / `AXManualAccessibility` 后台树遍历、无焦点点击、前置权限预检（`preflight_permissions` / `--request-permissions`）与光标归位 `CGEvent` 兜底
+  - Windows 原生 `UIA`（`UIInvokePattern` / `UIValuePattern` / `UITreeWalker`）+ 静默 `PostMessageW` + 隐藏桌面（`CreateDesktopW`）
+  - Excel 离线无锁读写（`calamine` / `umya-spreadsheet`）+ 实时进程操控（Win COM / macOS AppleScript），统一封装为 `excel_control`
+  - 通用 L1 Electron/Chromium 操控（`cdp_observe` / `cdp_action`）与 MCP **Streamable HTTP** 传输模式（`--transport http --bind 127.0.0.1:8787`）
 - [ ] **v0.3 移动端 IM 闭环与视觉兜底**
   - 飞书 WebSocket 长连接实战接入与高危审批交互卡片回调
   - Telegram / WhatsApp 插件扩展

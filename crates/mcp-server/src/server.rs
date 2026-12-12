@@ -3,7 +3,10 @@ use std::sync::Arc;
 use cue_cdp_agent::{
     observe_cdp_dom, perform_cdp_action, CdpDomActionRequest, DispatchRequest, SubAgentOrchestrator,
 };
-use cue_os_driver::{GuiActionKind, GuiActionRequest, NormalizedPoint, ObserveMode, OsDriver};
+use cue_os_driver::{
+    excel::{live_excel_action, read_workbook_offline, write_workbook_offline, CellWrite},
+    GuiActionKind, GuiActionRequest, NormalizedPoint, ObserveMode, OsDriver,
+};
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::Deserialize;
 use serde_json::json;
@@ -176,6 +179,48 @@ pub struct PreflightPermissionsParams {
     /// When true, automatically opens OS Privacy & Security settings to the missing permission pane.
     #[serde(default)]
     pub open_settings: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExcelCellParam {
+    /// A1-style cell coordinate (e.g. "A1", "B2").
+    pub cell: String,
+    /// Literal value to write.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Excel formula (e.g. "=SUM(B2:B10)").
+    #[serde(default)]
+    pub formula: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ExcelControlParams {
+    /// Action: "read_offline", "write_offline", "live_list_open", "live_read", or "live_write".
+    pub action: String,
+    /// File path for offline Excel read/write (`.xlsx`, `.xlsm`, `.xls`, `.ods`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional worksheet name.
+    #[serde(default)]
+    pub sheet: Option<String>,
+    /// Maximum rows to return for `read_offline` (1..=2000, default: 200).
+    #[serde(default)]
+    pub max_rows: Option<usize>,
+    /// Cells/formulas to write for `write_offline`.
+    #[serde(default)]
+    pub cells: Option<Vec<ExcelCellParam>>,
+    /// Create workbook automatically if missing for `write_offline` (default: true).
+    #[serde(default)]
+    pub create_if_missing: Option<bool>,
+    /// Cell or range (e.g. "A1" or "A1:E10") for `live_read` / `live_write`.
+    #[serde(default)]
+    pub range_or_cell: Option<String>,
+    /// Cell value or formula string for `live_write`.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Whether to save the active workbook after `live_write` (default: false).
+    #[serde(default)]
+    pub save: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -517,6 +562,78 @@ impl CueMcpServer {
         match perform_cdp_action(&target, &req, token).await {
             Ok(res) => json!({ "ok": true, "result": res }).to_string(),
             Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }
+
+    #[tool(
+        description = "L1/L2 Excel Automation. Supports lock-free offline `.xlsx`/`.xls`/`.ods` reading (`read_offline` via calamine) and editing (`write_offline` via umya-spreadsheet), plus live Microsoft Excel process control (`live_list_open`, `live_read`, `live_write` via macOS AppleScript or Windows COM) without stealing focus."
+    )]
+    async fn excel_control(&self, Parameters(params): Parameters<ExcelControlParams>) -> String {
+        if self.safety.is_killed() {
+            return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
+        }
+
+        match params.action.to_lowercase().as_str() {
+            "read_offline" => {
+                let Some(path) = params.path else {
+                    return json!({ "ok": false, "error": "`path` is required for read_offline" })
+                        .to_string();
+                };
+                let max_rows = params.max_rows.unwrap_or(200);
+                match read_workbook_offline(path, params.sheet, max_rows).await {
+                    Ok(res) => json!({ "ok": true, "workbook": res }).to_string(),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+                }
+            }
+            "write_offline" => {
+                let Some(path) = params.path else {
+                    return json!({ "ok": false, "error": "`path` is required for write_offline" })
+                        .to_string();
+                };
+                // Per-file Tier-2 lock prevents concurrent writes to the exact same .xlsx file
+                let _guard = self.locks.lock_app(&format!("xlsx:{path}")).await;
+                let cells: Vec<CellWrite> = params
+                    .cells
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| CellWrite {
+                        cell: c.cell,
+                        value: c.value,
+                        formula: c.formula,
+                    })
+                    .collect();
+                let create_if_missing = params.create_if_missing.unwrap_or(true);
+                match write_workbook_offline(path, params.sheet, cells, create_if_missing).await {
+                    Ok(res) => json!({ "ok": true, "result": res }).to_string(),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+                }
+            }
+            "live_list_open" | "live_read" | "live_write" => {
+                let _guard = self.locks.lock_app("microsoft-excel").await;
+                let live_act = params.action.trim_start_matches("live_");
+                let mapped = if live_act == "list_open" {
+                    "list_open"
+                } else {
+                    params.action.as_str()
+                };
+                match live_excel_action(
+                    mapped,
+                    params.sheet.as_deref(),
+                    params.range_or_cell.as_deref(),
+                    params.value.as_deref(),
+                    params.save.unwrap_or(false),
+                )
+                .await
+                {
+                    Ok(res) => json!({ "ok": true, "result": res }).to_string(),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+                }
+            }
+            other => json!({
+                "ok": false,
+                "error": format!("unsupported excel_control action `{other}`; expected read_offline, write_offline, live_list_open, live_read, or live_write")
+            })
+            .to_string(),
         }
     }
 

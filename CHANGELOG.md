@@ -2,6 +2,23 @@
 
 All notable changes to `computer-use-everythings` will be documented in this file.
 
+## [0.2.0] - 2026-12-12
+
+### Added
+- **Native macOS L2/L3 Driver (`crates/os-driver/src/macos.rs`)**:
+  - Pure Rust FFI against `ApplicationServices`, `CoreFoundation`, and `CoreGraphics`.
+  - Automatic Electron/Chromium `AXManualAccessibility` activation, silent background `AXPress`/`AXShowMenu`, cursor-restoring `CGEvent` fallback, and 500-char safe text truncation.
+  - Upfront permission preflight (`AXIsProcessTrustedWithOptions` + `CGRequestScreenCaptureAccess`), `preflight_permissions` MCP tool, `--request-permissions` CLI flag, and Tauri Step-1 auto-preflight.
+- **Native Windows L2/L3 Driver (`crates/os-driver/src/windows.rs`)**:
+  - Native `uiautomation` (`UITreeWalker`, `UIInvokePattern`, `UIValuePattern`), silent `PostMessageW` background click/text/close, `CreateDesktopW` hidden desktop (`HiddenDesktop`), and cursor-restoring `SendInput` fallback.
+- **Excel Automation (`crates/os-driver/src/excel.rs`, `excel_control` MCP tool)**:
+  - Lock-free offline `.xlsx`/`.xls`/`.ods` reading (`calamine`) and `.xlsx` creation/editing with formulas (`umya-spreadsheet`).
+  - Live Microsoft Excel process automation via macOS AppleScript and Windows COM (`GetActiveObject("Excel.Application")`).
+- **Universal L1 CDP DOM Tools (`crates/cdp-agent/src/dom_ui.rs`)**:
+  - `cdp_observe` and `cdp_action` for focus-free background control of any CDP-enabled Electron/Chromium app.
+- **MCP Streamable HTTP Transport (`crates/mcp-server/src/main.rs`)**:
+  - `--transport http --bind 127.0.0.1:8787` serving `/mcp` via `rmcp` `StreamableHttpService` + `axum` alongside `/health`.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

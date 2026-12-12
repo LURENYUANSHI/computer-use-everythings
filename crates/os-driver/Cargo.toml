@@ -9,10 +9,19 @@ description = "Cross-platform host OS driver (L1 shell/process, L2 Accessibility
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+calamine.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+umya-spreadsheet.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-serde_json.workspace = true
+uiautomation = "0.26"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,3 +1,4 @@
+pub mod excel;
 pub mod types;
 
 #[cfg(target_os = "macos")]
@@ -6,6 +7,8 @@ mod macos;
 mod stub;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::HiddenDesktop;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,7 +79,7 @@ pub fn create_os_driver() -> Arc<dyn OsDriver> {
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(windows::WindowsDriver)
+        Arc::new(windows::WindowsDriver::new())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

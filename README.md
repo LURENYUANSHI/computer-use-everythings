@@ -129,6 +129,7 @@ Or auto-write the configuration using the built-in helper:
 | `window_control` | L1/L2 | Per-App Serial | List windows, launch apps (optionally with `--remote-debugging-port`), focus, or close windows. |
 | `observe_screen` | L2/L3 | Per-App / Global | Capture compact Accessibility Tree JSON (`tree`, default token-saver), `vision` metadata, or `hybrid`. |
 | `gui_action` | L2/L3 | Global Serial | Unified GUI action supporting `element_id` priority or `0..1000` normalized coordinates (HiDPI-safe). |
+| `excel_control` | L1/L2 | Lock-Free / Per-File / Per-App | Offline `.xlsx`/`.xls`/`.ods` read (`calamine`) & write/formulas (`umya-spreadsheet`), plus live Microsoft Excel automation (macOS AppleScript / Windows COM). |
 | `kill_switch` | Core | Immediate | Query, trigger, or reset the global emergency brake (`CancellationToken`) to abort all active operations. |
 
 ---
@@ -160,10 +161,11 @@ computer-use-everythings/
   - `SafetyGuard` high-risk command interception + Global Kill Switch (`CancellationToken`)
   - `cdp-agent` auto-discovery & concurrent Sub-agent lifecycle state machine (`dispatch_task` / `wait_tasks`)
   - Tauri 3-step onboarding wizard UI & AI-First `install.md`
-- [ ] **v0.2 Deep OS Accessibility & Office Suite**
-  - Native macOS `AXUIElement` / `AXPress` deep tree traversal and background invocation
-  - Native Windows `UIA` (`InvokePattern` / `ValuePattern`) + `PostMessage` + hidden desktop (`CreateDesktop`)
-  - Live Excel COM / JXA + offline `calamine` / `umya-spreadsheet` workflows
+- [x] **v0.2 Deep OS Accessibility, Office Suite & Streamable HTTP**
+  - Native macOS `AXUIElement` / `AXPress` / `AXManualAccessibility` background tree traversal, upfront permission preflight (`preflight_permissions` & `--request-permissions`), and cursor-restoring `CGEvent` fallback
+  - Native Windows `UIA` (`UIInvokePattern` / `UIValuePattern` / `UITreeWalker`) + silent `PostMessageW` + isolated hidden desktop (`CreateDesktopW`)
+  - Offline Excel (`calamine` / `umya-spreadsheet`) + Live Microsoft Excel process control (macOS AppleScript / Windows COM) via `excel_control`
+  - Universal L1 Electron/Chromium DOM control (`cdp_observe` / `cdp_action`) & MCP **Streamable HTTP** transport (`--transport http --bind 127.0.0.1:8787`)
 - [ ] **v0.3 Mobile IM & Vision Fallback**
   - Live Feishu WebSocket long-connection bot + interactive card approval roundtrip
   - Telegram / WhatsApp gateway adapters

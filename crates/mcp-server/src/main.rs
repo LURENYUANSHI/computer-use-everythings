@@ -2,11 +2,23 @@ mod concurrency;
 mod safety;
 mod server;
 
+use std::sync::Arc;
+
 use anyhow::Result;
+use axum::routing::get;
+use axum::Router;
 use clap::Parser;
 use cue_cdp_agent::{discover_targets, parse_ports_env};
 use cue_os_driver::create_os_driver;
-use rmcp::{transport::stdio, ServiceExt};
+use rmcp::{
+    transport::{
+        stdio,
+        streamable_http_server::{
+            session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        },
+    },
+    ServiceExt,
+};
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
@@ -20,9 +32,13 @@ use crate::server::CueMcpServer;
     about = "computer-use-everythings: Host-Level GUI Meta-Orchestrator MCP Server"
 )]
 struct Cli {
-    /// Transport mode (`stdio`).
+    /// Transport mode (`stdio` or `http` for MCP Streamable HTTP).
     #[arg(long, default_value = "stdio")]
     transport: String,
+
+    /// Bind address when using `--transport http` (default: 127.0.0.1:8787).
+    #[arg(long, default_value = "127.0.0.1:8787")]
+    bind: String,
 
     /// Scan local CDP ports and print discovered AI desktop targets as JSON, then exit.
     #[arg(long)]
@@ -101,13 +117,6 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if cli.transport != "stdio" {
-        anyhow::bail!(
-            "Unsupported transport `{}` in v0.1 (currently `stdio` is supported; Streamable HTTP is planned for v0.2).",
-            cli.transport
-        );
-    }
-
     let os_driver = create_os_driver();
 
     // Upfront startup permission preflight so missing permissions are surfaced immediately, not mid-task.
@@ -133,8 +142,34 @@ async fn main() -> Result<()> {
     let safety = SafetyGuard::with_default_gateway();
     let mcp_server = CueMcpServer::new(os_driver, safety);
 
-    tracing::info!("Starting computer-use-everythings MCP server (transport=stdio)");
-    let service = mcp_server.serve(stdio()).await?;
-    service.waiting().await?;
+    match cli.transport.to_lowercase().as_str() {
+        "stdio" => {
+            tracing::info!("Starting computer-use-everythings MCP server (transport=stdio)");
+            let service = mcp_server.serve(stdio()).await?;
+            service.waiting().await?;
+        }
+        "http" | "streamable-http" => {
+            let server_for_factory = mcp_server.clone();
+            let http_service = StreamableHttpService::new(
+                move || Ok(server_for_factory.clone()),
+                Arc::new(LocalSessionManager::default()),
+                StreamableHttpServerConfig::default(),
+            );
+            let app = Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .nest_service("/mcp", http_service);
+
+            let listener = tokio::net::TcpListener::bind(&cli.bind).await?;
+            tracing::info!(
+                bind = %cli.bind,
+                endpoint = %format!("http://{}/mcp", cli.bind),
+                "Starting computer-use-everythings MCP server (transport=streamable-http)"
+            );
+            axum::serve(listener, app).await?;
+        }
+        other => {
+            anyhow::bail!("Unsupported transport `{other}`; expected `stdio` or `http`.");
+        }
+    }
     Ok(())
 }
