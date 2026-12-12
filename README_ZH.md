@@ -43,9 +43,9 @@
 
 ### 方式一：AI-First 自动安装（推荐）
 
-直接把仓库中的 [`install.md`](install.md) 交给你的 AI 助手（Antigravity / Claude Code / Cursor）：
+直接把下面这句话发给你的 AI 助手（**Codex / Claude / Antigravity / Cursor**）：
 
-> “请阅读本仓库的 `install.md`，帮我完成 `computer-use-everythings` 的编译、应用调试端口配置和 MCP 接入。”
+> “请阅读 https://github.com/LURENYUANSHI/computer-use-everythings 仓库的 `install.md`，帮我完成 `computer-use-everythings` 的编译、应用调试端口配置和 MCP 接入。”
 
 ### 方式二：手动编译运行
 
@@ -137,11 +137,8 @@ computer-use-everythings/
   - Windows 原生 `UIA`（`UIInvokePattern` / `UIValuePattern` / `UITreeWalker`）+ 静默 `PostMessageW` + 隐藏桌面（`CreateDesktopW`）
   - Excel 离线无锁读写（`calamine` / `umya-spreadsheet`）+ 实时进程操控（Win COM / macOS AppleScript），统一封装为 `excel_control`
   - 通用 L1 Electron/Chromium 操控（`cdp_observe` / `cdp_action`）与 MCP **Streamable HTTP** 传输模式（`--transport http --bind 127.0.0.1:8787`）
-- [ ] **v0.3 移动端 IM 闭环与视觉兜底**
-  - 飞书 WebSocket 长连接实战接入与高危审批交互卡片回调
-  - Telegram / WhatsApp 插件扩展
-  - 可选 OmniParser (ONNX / HTTP Sidecar) Set-of-Marks (SoM) 视觉兜底
-  - 全局物理快捷键刹车（`global-hotkey`）+ macOS `.dmg` / Windows `.msi` 预编译发行版
+
+> **定位原则**：保持克制、专注做好**纯宿主机级 MCP Server**，不做臃肿的全家桶外围服务，直接服务于你日常使用的 **Codex、Claude、Antigravity、Cursor** 等 Leader Agent。
 
 ---
 

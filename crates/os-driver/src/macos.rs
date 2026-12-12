@@ -831,7 +831,7 @@ impl OsDriver for MacOsDriver {
                 tree: None,
                 screen_width,
                 screen_height,
-                note: "Vision SoM pipeline (OmniParser) is planned for v0.3; use `tree` (native macOS AXUIElement) for token-saving L2 control.".into(),
+                note: "Use `tree` (native macOS AXUIElement) for low-token, zero-focus L2 control; pair with your Leader Agent's native vision if needed.".into(),
             });
         }
 

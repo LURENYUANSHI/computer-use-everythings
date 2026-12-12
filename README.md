@@ -69,9 +69,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for full details on the concurrency lock 
 
 ### Option A: AI-First Setup (Recommended)
 
-Simply point your AI coding agent (Antigravity, Claude Code, Cursor, etc.) at [`install.md`](install.md):
+Simply send this prompt directly to your AI assistant (**Codex / Claude / Antigravity / Cursor**):
 
-> "Read `install.md` in this repo and set up `computer-use-everythings` on my machine."
+> "Read `install.md` in https://github.com/LURENYUANSHI/computer-use-everythings and help me compile `computer-use-everythings`, configure app debugging ports, and connect the MCP server."
 
 ### Option B: Manual Build & Run
 
@@ -166,11 +166,8 @@ computer-use-everythings/
   - Native Windows `UIA` (`UIInvokePattern` / `UIValuePattern` / `UITreeWalker`) + silent `PostMessageW` + isolated hidden desktop (`CreateDesktopW`)
   - Offline Excel (`calamine` / `umya-spreadsheet`) + Live Microsoft Excel process control (macOS AppleScript / Windows COM) via `excel_control`
   - Universal L1 Electron/Chromium DOM control (`cdp_observe` / `cdp_action`) & MCP **Streamable HTTP** transport (`--transport http --bind 127.0.0.1:8787`)
-- [ ] **v0.3 Mobile IM & Vision Fallback**
-  - Live Feishu WebSocket long-connection bot + interactive card approval roundtrip
-  - Telegram / WhatsApp gateway adapters
-  - Optional OmniParser (ONNX / HTTP sidecar) Set-of-Marks (SoM) vision fallback
-  - Global physical hotkey Kill Switch (`global-hotkey`) + signed macOS `.dmg` & Windows `.msi` releases
+
+> **Design Philosophy**: Stay lean and focused as a pure **Host-Level MCP Server** — built to plug directly into your **Codex**, **Claude**, **Antigravity**, and **Cursor** workflows without bloated sidecar services.
 
 ---
 

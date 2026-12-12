@@ -501,7 +501,7 @@ impl OsDriver for WindowsDriver {
                 tree: None,
                 screen_width,
                 screen_height,
-                note: "Use `tree` (native Windows UIA) for background L2 control; OmniParser SoM Vision arrives in v0.3.".into(),
+                note: "Use `tree` (native Windows UIA) for low-token, background L2 control; pair with your Leader Agent's native vision if needed.".into(),
             });
         }
 

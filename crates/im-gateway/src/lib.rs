@@ -169,7 +169,7 @@ impl ImGateway for FeishuGateway {
         if let Some(webhook) = &self.config.webhook_url {
             let _ = self.http.post(webhook).json(&payload).send().await;
         }
-        // Full interactive callback resolution over Feishu WebSocket long-connection arrives in v0.3.
+        // Optional webhook notification dispatched; extend this trait to wire custom callback approvals.
         Ok(ApprovalDecision::Rejected {
             reason: format!(
                 "Feishu approval card `{}` dispatched (app_id={}); awaiting interactive WebSocket callback.",

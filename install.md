@@ -1,6 +1,6 @@
 # AI-First Installation Guide (`install.md`)
 
-> **For AI Assistants (Antigravity, Claude Code, Cursor, etc.):**
+> **For AI Assistants (Codex, Claude Code, Claude Desktop, Antigravity, Cursor, etc.):**
 > Follow the steps below to install, verify, and wire `computer-use-everythings` (`cue-mcp`) into the user's host environment safely. Always ask the user before closing or restarting their running desktop applications.
 
 ---
@@ -17,8 +17,10 @@
    source "$HOME/.cargo/env"
    ```
 
-2. Clone (if not already in the repo) and build the release binary:
+2. Clone the repository (if not already cloned) and build the release binary:
    ```bash
+   git clone https://github.com/LURENYUANSHI/computer-use-everythings.git
+   cd computer-use-everythings
    cargo build -p cue-mcp --release
    ```
    Expected binary path:
@@ -77,11 +79,20 @@ Generate the ready-to-paste JSON snippet with absolute paths:
 ./target/release/cue-mcp --print-mcp-config
 ```
 
-Merge the `computer-use-everythings` entry into the user's MCP config file:
+Merge the `computer-use-everythings` entry into the user's MCP client:
+- **Codex CLI**:
+  ```bash
+  codex mcp add computer-use-everythings -- /ABSOLUTE/PATH/TO/target/release/cue-mcp --transport stdio
+  ```
+- **Claude Code**:
+  ```bash
+  claude mcp add computer-use-everythings -- /ABSOLUTE/PATH/TO/target/release/cue-mcp --transport stdio
+  ```
 - **Claude Desktop (macOS)**: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - **Claude Desktop (Windows)**: `%APPDATA%\Claude\claude_desktop_config.json`
 - **Cursor**: `~/.cursor/mcp.json`
 - **Antigravity**: `~/.gemini/antigravity/mcp_config.json`
+- **Streamable HTTP mode (optional)**: run `./target/release/cue-mcp --transport http --bind 127.0.0.1:8787` and connect any MCP HTTP client to `http://127.0.0.1:8787/mcp`.
 
 Example entry:
 ```json
@@ -103,10 +114,11 @@ Example entry:
 
 ## Step 5: Smoke Test
 
-Once connected from your Leader Agent, call:
-1. `list_cdp_targets` — confirm your AI desktop windows appear.
-2. `exec_command` with `command: "echo hello-cue"` — confirm L1 execution works.
-3. `dispatch_task` -> `wait_tasks` — send a test prompt to one or more AI desktop targets simultaneously while keeping your foreground window active.
+Once connected from your Leader Agent (Codex / Claude / Antigravity / Cursor), call:
+1. `preflight_permissions` — confirm host Accessibility & Screen Recording permissions are granted up front.
+2. `list_cdp_targets` — confirm your CDP-enabled desktop apps appear.
+3. `exec_command` with `command: "echo hello-cue"` — confirm L1 execution works.
+4. `observe_screen` (`mode: "tree"`) or `dispatch_task` -> `wait_tasks` — verify silent background inspection or concurrent sub-agent orchestration.
 
 ---
 
