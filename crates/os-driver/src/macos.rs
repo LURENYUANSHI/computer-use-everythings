@@ -324,7 +324,12 @@ unsafe fn ax_label(el: AXUIElementRef) -> String {
     for attr in ["AXTitle", "AXDescription", "AXValue", "AXHelp"] {
         if let Some(s) = ax_attr_string(el, attr) {
             let trimmed = s.trim();
-            if !trimmed.is_empty() && trimmed.len() <= 200 {
+            if !trimmed.is_empty() {
+                // Keep long text (e.g. tweets/messages) by truncating cleanly instead of dropping it
+                if trimmed.chars().count() > 500 {
+                    let truncated: String = trimmed.chars().take(500).collect();
+                    return format!("{truncated}…");
+                }
                 return trimmed.to_string();
             }
         }
