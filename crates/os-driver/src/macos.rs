@@ -302,23 +302,45 @@ unsafe fn ax_bounds(el: AXUIElementRef) -> Option<Rect> {
     }
 }
 
-unsafe fn ax_children(el: AXUIElementRef) -> Vec<CfOwned> {
-    let Some(arr) = ax_copy_attr(el, "AXChildren") else {
-        return vec![];
-    };
+unsafe fn ax_children_attr(
+    el: AXUIElementRef,
+    attr: &str,
+    max_items: isize,
+) -> Option<Vec<CfOwned>> {
+    let arr = ax_copy_attr(el, attr)?;
     if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
-        return vec![];
+        return None;
     }
     let count = CFArrayGetCount(arr.as_ptr());
-    let mut out = Vec::with_capacity(count.max(0) as usize);
-    for i in 0..count {
+    if count <= 0 {
+        return None;
+    }
+    let take = count.min(max_items);
+    let mut out = Vec::with_capacity(take as usize);
+    for i in 0..take {
         let item = CFArrayGetValueAtIndex(arr.as_ptr(), i);
         if !item.is_null() {
             CFRetain(item);
             out.push(CfOwned(item));
         }
     }
-    out
+    Some(out)
+}
+
+unsafe fn ax_children(el: AXUIElementRef) -> Vec<CfOwned> {
+    // On massive AppKit tables/outlines (e.g. Apple Mail's 4,476-row inbox or Finder lists),
+    // prefer AXVisibleRows / AXVisibleChildren so macOS doesn't serialize thousands of offscreen rows.
+    if let Some(role) = ax_attr_string(el, "AXRole") {
+        if matches!(role.as_str(), "AXTable" | "AXOutline" | "AXList") {
+            if let Some(rows) = ax_children_attr(el, "AXVisibleRows", 80) {
+                return rows;
+            }
+            if let Some(vis) = ax_children_attr(el, "AXVisibleChildren", 80) {
+                return vis;
+            }
+        }
+    }
+    ax_children_attr(el, "AXChildren", 80).unwrap_or_default()
 }
 
 unsafe fn ax_label(el: AXUIElementRef) -> String {
