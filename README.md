@@ -121,6 +121,8 @@ Or auto-write the configuration using the built-in helper:
 | --- | --- | --- | --- |
 | `exec_command` | L1 | Lock-Free | Execute host shell commands with timeout, cancellation, and high-risk policy checks. |
 | `list_cdp_targets` | L1 | Lock-Free | Auto-discover running Electron/Chromium AI desktop windows listening on CDP ports. |
+| `cdp_observe` | L1 | Lock-Free | Silently inspect visible interactive DOM elements inside any CDP-enabled Electron/Chromium app (zero focus hijack). |
+| `cdp_action` | L1 | Per-Target Serial | Silently click, double-click, right-click, hover, type, or scroll inside any CDP-enabled desktop app via CDP events. |
 | `dispatch_task` | L1 | Per-Target Serial | Silently inject a prompt into a target AI desktop app (no clipboard, no focus hijack) and immediately return a `task_id`. |
 | `wait_tasks` | L1 | Lock-Free | Concurrently await one or more `task_id`s through the `Generating -> Stabilizing -> Completed` state machine and collect full Markdown replies. |
 | `window_control` | L1/L2 | Per-App Serial | List windows, launch apps (optionally with `--remote-debugging-port`), focus, or close windows. |

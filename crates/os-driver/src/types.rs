@@ -122,6 +122,7 @@ pub struct GuiActionRequest {
     pub action: GuiActionKind,
     pub target_app: Option<String>,
     pub element_id: Option<String>,
+    pub text_match: Option<String>,
     pub point: Option<NormalizedPoint>,
     pub text: Option<String>,
     pub key: Option<String>,

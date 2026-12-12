@@ -60,6 +60,15 @@ impl SubAgentOrchestrator {
         discover_targets(&ports).await
     }
 
+    pub async fn resolve_target_info(&self, query: &str) -> Result<CdpTargetInfo> {
+        let targets = self.discover(None).await;
+        resolve_target(&targets, query).ok_or_else(|| {
+            anyhow!(
+                "CDP target `{query}` not found. Run `list_cdp_targets` or launch the Electron app with `--remote-debugging-port=9222`."
+            )
+        })
+    }
+
     /// Dispatches a prompt asynchronously to a CDP-enabled AI desktop target.
     /// Returns immediately with a `task_id`; callers collect results via `wait_tasks`.
     pub async fn dispatch_task(

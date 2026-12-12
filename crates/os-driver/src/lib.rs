@@ -48,6 +48,7 @@ pub trait OsDriver: Send + Sync {
         &self,
         mode: ObserveMode,
         target_app: Option<&str>,
+        query: Option<&str>,
         max_depth: usize,
     ) -> Result<ScreenObservation, OsDriverError>;
 
@@ -60,7 +61,7 @@ pub trait OsDriver: Send + Sync {
 pub fn create_os_driver() -> Arc<dyn OsDriver> {
     #[cfg(target_os = "macos")]
     {
-        Arc::new(macos::MacOsDriver)
+        Arc::new(macos::MacOsDriver::new())
     }
     #[cfg(target_os = "windows")]
     {

@@ -1,31 +1,717 @@
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::ptr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 use crate::types::*;
 use crate::OsDriver;
 
-pub struct MacOsDriver;
+// ============================================================================
+// Native macOS CoreFoundation / ApplicationServices (AX) / CoreGraphics FFI
+// ============================================================================
 
-async fn run_jxa(script: &str) -> Result<String, OsDriverError> {
-    let mut cmd = Command::new("osascript");
-    cmd.args(["-l", "JavaScript", "-e", script])
-        .kill_on_drop(true);
+type CFTypeRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFNumberRef = *const c_void;
+type CFBooleanRef = *const c_void;
+type AXUIElementRef = *const c_void;
+type AXValueRef = *const c_void;
+type CGEventRef = *mut c_void;
+type CGEventSourceRef = *const c_void;
 
-    let output = timeout(Duration::from_secs(3), cmd.output())
-        .await
-        .map_err(|_| OsDriverError::Timeout(3000))?
-        .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?;
+type CFIndex = isize;
+type AXError = i32;
+type CGDirectDisplayID = u32;
 
-    if !output.status.success() {
-        return Err(OsDriverError::CommandFailed(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_SINT32_TYPE: i32 = 3;
+const K_CF_NUMBER_FLOAT64_TYPE: i32 = 6;
+const K_AX_VALUE_CGPOINT_TYPE: u32 = 1;
+const K_AX_VALUE_CGSIZE_TYPE: u32 = 2;
+const K_AX_ERROR_SUCCESS: AXError = 0;
+
+const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+
+const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFBooleanTrue: CFBooleanRef;
+    fn CFRelease(cf: CFTypeRef);
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFStringCreateWithCString(
+        alloc: CFTypeRef,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
+    fn CFStringGetCString(
+        the_string: CFStringRef,
+        buffer: *mut c_char,
+        buffer_size: CFIndex,
+        encoding: u32,
+    ) -> bool;
+    fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+    fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+    fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> CFTypeRef;
+    fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+    fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void) -> bool;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
+    fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+    fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        mouse_type: u32,
+        mouse_cursor_position: CGPoint,
+        mouse_button: u32,
+    ) -> CGEventRef;
+    fn CGEventCreateKeyboardEvent(
+        source: CGEventSourceRef,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> CGEventRef;
+    fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
+    fn CGEventCreateScrollWheelEvent(
+        source: CGEventSourceRef,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+    ) -> CGEventRef;
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventPost(tap: u32, event: CGEventRef);
+}
+
+/// RAII wrapper for owned CoreFoundation references.
+struct CfOwned(CFTypeRef);
+
+impl CfOwned {
+    unsafe fn from_create(ptr: CFTypeRef) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    fn as_ptr(&self) -> CFTypeRef {
+        self.0
+    }
+}
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn cf_str(s: &str) -> CfOwned {
+    let c = CString::new(s).unwrap_or_else(|_| CString::new("").unwrap());
+    unsafe {
+        CfOwned::from_create(CFStringCreateWithCString(
+            ptr::null(),
+            c.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        ))
+        .expect("CFStringCreateWithCString returned null")
+    }
+}
+
+unsafe fn cf_to_string(ptr: CFTypeRef) -> Option<String> {
+    if ptr.is_null() || CFGetTypeID(ptr) != CFStringGetTypeID() {
+        return None;
+    }
+    let len = CFStringGetLength(ptr);
+    let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+    let mut buf = vec![0u8; max_size as usize];
+    if CFStringGetCString(
+        ptr,
+        buf.as_mut_ptr() as *mut c_char,
+        max_size,
+        K_CF_STRING_ENCODING_UTF8,
+    ) {
+        CStr::from_ptr(buf.as_ptr() as *const c_char)
+            .to_str()
+            .ok()
+            .map(ToString::to_string)
+    } else {
+        None
+    }
+}
+
+unsafe fn cf_dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
+    let k = cf_str(key);
+    let v = CFDictionaryGetValue(dict, k.as_ptr());
+    cf_to_string(v)
+}
+
+unsafe fn cf_dict_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
+    let k = cf_str(key);
+    let v = CFDictionaryGetValue(dict, k.as_ptr());
+    if v.is_null() {
+        return None;
+    }
+    let mut out: i32 = 0;
+    if CFNumberGetValue(
+        v,
+        K_CF_NUMBER_SINT32_TYPE,
+        &mut out as *mut _ as *mut c_void,
+    ) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+unsafe fn cf_dict_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
+    let k = cf_str(key);
+    let v = CFDictionaryGetValue(dict, k.as_ptr());
+    if v.is_null() {
+        return None;
+    }
+    let mut out: f64 = 0.0;
+    if CFNumberGetValue(
+        v,
+        K_CF_NUMBER_FLOAT64_TYPE,
+        &mut out as *mut _ as *mut c_void,
+    ) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+unsafe fn ax_copy_attr(el: AXUIElementRef, attr: &str) -> Option<CfOwned> {
+    let key = cf_str(attr);
+    let mut val: CFTypeRef = ptr::null();
+    let err = AXUIElementCopyAttributeValue(el, key.as_ptr(), &mut val);
+    if err == K_AX_ERROR_SUCCESS {
+        CfOwned::from_create(val)
+    } else {
+        None
+    }
+}
+
+unsafe fn ax_attr_string(el: AXUIElementRef, attr: &str) -> Option<String> {
+    let v = ax_copy_attr(el, attr)?;
+    cf_to_string(v.as_ptr())
+}
+
+unsafe fn ax_bounds(el: AXUIElementRef) -> Option<Rect> {
+    let pos_val = ax_copy_attr(el, "AXPosition")?;
+    let sz_val = ax_copy_attr(el, "AXSize")?;
+    let mut pt = CGPoint::default();
+    let mut sz = CGSize::default();
+    let ok1 = AXValueGetValue(
+        pos_val.as_ptr(),
+        K_AX_VALUE_CGPOINT_TYPE,
+        &mut pt as *mut _ as *mut c_void,
+    );
+    let ok2 = AXValueGetValue(
+        sz_val.as_ptr(),
+        K_AX_VALUE_CGSIZE_TYPE,
+        &mut sz as *mut _ as *mut c_void,
+    );
+    if ok1 && ok2 {
+        Some(Rect {
+            x: pt.x.round() as i32,
+            y: pt.y.round() as i32,
+            width: sz.width.round() as i32,
+            height: sz.height.round() as i32,
+        })
+    } else {
+        None
+    }
+}
+
+unsafe fn ax_children(el: AXUIElementRef) -> Vec<CfOwned> {
+    let Some(arr) = ax_copy_attr(el, "AXChildren") else {
+        return vec![];
+    };
+    if CFGetTypeID(arr.as_ptr()) != CFArrayGetTypeID() {
+        return vec![];
+    }
+    let count = CFArrayGetCount(arr.as_ptr());
+    let mut out = Vec::with_capacity(count.max(0) as usize);
+    for i in 0..count {
+        let item = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+        if !item.is_null() {
+            CFRetain(item);
+            out.push(CfOwned(item));
+        }
+    }
+    out
+}
+
+unsafe fn ax_label(el: AXUIElementRef) -> String {
+    for attr in ["AXTitle", "AXDescription", "AXValue", "AXHelp"] {
+        if let Some(s) = ax_attr_string(el, attr) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 200 {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn main_display_size() -> (u32, u32) {
+    unsafe {
+        let id = CGMainDisplayID();
+        let w = CGDisplayPixelsWide(id) as u32;
+        let h = CGDisplayPixelsHigh(id) as u32;
+        if w > 0 && h > 0 {
+            (w, h)
+        } else {
+            (1440, 900)
+        }
+    }
+}
+
+fn list_windows_native() -> Vec<WindowInfo> {
+    unsafe {
+        let arr_ptr = CGWindowListCopyWindowInfo(
+            K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+            0,
+        );
+        let Some(arr) = CfOwned::from_create(arr_ptr) else {
+            return vec![];
+        };
+        let count = CFArrayGetCount(arr.as_ptr());
+        let mut out = Vec::new();
+        for i in 0..count {
+            let dict = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+            if dict.is_null() {
+                continue;
+            }
+            let layer = cf_dict_i32(dict, "kCGWindowLayer").unwrap_or(0);
+            if layer != 0 {
+                continue;
+            }
+            let owner = cf_dict_string(dict, "kCGWindowOwnerName").unwrap_or_default();
+            if owner.is_empty() {
+                continue;
+            }
+            let pid = cf_dict_i32(dict, "kCGWindowOwnerPID").map(|p| p as u32);
+            let win_num = cf_dict_i32(dict, "kCGWindowNumber").unwrap_or(i as i32);
+            let title = cf_dict_string(dict, "kCGWindowName")
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| owner.clone());
+
+            let bounds_key = cf_str("kCGWindowBounds");
+            let bounds_dict = CFDictionaryGetValue(dict, bounds_key.as_ptr());
+            let bounds = if !bounds_dict.is_null() {
+                Some(Rect {
+                    x: cf_dict_f64(bounds_dict, "X").unwrap_or(0.0).round() as i32,
+                    y: cf_dict_f64(bounds_dict, "Y").unwrap_or(0.0).round() as i32,
+                    width: cf_dict_f64(bounds_dict, "Width").unwrap_or(0.0).round() as i32,
+                    height: cf_dict_f64(bounds_dict, "Height").unwrap_or(0.0).round() as i32,
+                })
+            } else {
+                None
+            };
+
+            out.push(WindowInfo {
+                id: format!("{}:{win_num}", pid.unwrap_or(0)),
+                title,
+                app_name: owner,
+                pid,
+                bounds,
+                is_focused: out.is_empty(),
+            });
+        }
+        out
+    }
+}
+
+fn find_app_pid(target_app: Option<&str>) -> Option<(i32, String)> {
+    let windows = list_windows_native();
+    if let Some(needle) = target_app {
+        let q = needle.to_lowercase();
+        if let Some(w) = windows
+            .iter()
+            .find(|w| w.app_name.to_lowercase().contains(&q) || w.title.to_lowercase().contains(&q))
+        {
+            if let Some(pid) = w.pid {
+                return Some((pid as i32, w.app_name.clone()));
+            }
+        }
+        // Fallback: check running processes via `pgrep -fi` (for minimized/background windows)
+        if let Ok(out) = std::process::Command::new("pgrep")
+            .args(["-i", needle])
+            .output()
+        {
+            if let Some(first_line) = String::from_utf8_lossy(&out.stdout).lines().next() {
+                if let Ok(pid) = first_line.trim().parse::<i32>() {
+                    return Some((pid, needle.to_string()));
+                }
+            }
+        }
+        None
+    } else {
+        windows
+            .into_iter()
+            .find_map(|w| w.pid.map(|p| (p as i32, w.app_name)))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedAxElement {
+    pid: i32,
+    name: String,
+    bounds: Option<Rect>,
+}
+
+struct WalkCtx<'a> {
+    pid: i32,
+    query: Option<&'a str>,
+    max_depth: usize,
+    max_nodes: usize,
+    counter: usize,
+    nodes: Vec<UiNode>,
+    cache: Vec<(String, CachedAxElement)>,
+}
+
+unsafe fn walk_ax_elements(el: AXUIElementRef, depth: usize, ctx: &mut WalkCtx<'_>) {
+    if ctx.nodes.len() >= ctx.max_nodes || depth > ctx.max_depth {
+        return;
+    }
+
+    let role = ax_attr_string(el, "AXRole").unwrap_or_else(|| "AXUnknown".into());
+    let label = ax_label(el);
+    let bounds = ax_bounds(el);
+
+    let matches_query = match ctx.query {
+        Some(q) if !q.is_empty() => label.to_lowercase().contains(&q.to_lowercase()),
+        _ => !label.is_empty(),
+    };
+
+    let has_valid_bounds = bounds
+        .as_ref()
+        .map(|b| b.width > 1 && b.height > 1)
+        .unwrap_or(true);
+
+    if matches_query && has_valid_bounds && !label.is_empty() {
+        let id = format!("ax-{}", ctx.counter);
+        ctx.counter += 1;
+        ctx.cache.push((
+            id.clone(),
+            CachedAxElement {
+                pid: ctx.pid,
+                name: label.clone(),
+                bounds: bounds.clone(),
+            },
+        ));
+        ctx.nodes.push(UiNode {
+            element_id: id,
+            role,
+            name: label,
+            value: None,
+            bounds,
+            children: vec![],
+        });
+    }
+
+    for child in ax_children(el) {
+        if ctx.nodes.len() >= ctx.max_nodes {
+            break;
+        }
+        walk_ax_elements(child.as_ptr(), depth + 1, ctx);
+    }
+}
+
+/// Locates a live `AXUIElement` inside `pid`'s windows matching `text_match` or cached `(role, name, bounds)`.
+unsafe fn find_live_ax_element(
+    el: AXUIElementRef,
+    depth: usize,
+    max_depth: usize,
+    target_name: &str,
+    target_bounds: Option<&Rect>,
+    exact: bool,
+) -> Option<CfOwned> {
+    if depth > max_depth {
+        return None;
+    }
+
+    let label = ax_label(el);
+    let name_ok = if exact {
+        label.eq_ignore_ascii_case(target_name) || label == target_name
+    } else {
+        label.to_lowercase().contains(&target_name.to_lowercase())
+    };
+
+    if name_ok && !label.is_empty() {
+        let bounds_ok = match target_bounds {
+            Some(tb) => ax_bounds(el)
+                .map(|b| (b.x - tb.x).abs() <= 6 && (b.y - tb.y).abs() <= 6)
+                .unwrap_or(false),
+            None => true,
+        };
+        if bounds_ok {
+            CFRetain(el);
+            return Some(CfOwned(el));
+        }
+    }
+
+    for child in ax_children(el) {
+        if let Some(found) = find_live_ax_element(
+            child.as_ptr(),
+            depth + 1,
+            max_depth,
+            target_name,
+            target_bounds,
+            exact,
+        ) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+unsafe fn perform_ax_action_with_parent_fallback(el: AXUIElementRef, action_name: &str) -> bool {
+    let action_cf = cf_str(action_name);
+    if AXUIElementPerformAction(el, action_cf.as_ptr()) == K_AX_ERROR_SUCCESS {
+        return true;
+    }
+    // Many Electron AXStaticText nodes delegate clicks to their parent AXGroup/AXLink/AXRow
+    let mut current: Option<CfOwned> = ax_copy_attr(el, "AXParent");
+    for _ in 0..3 {
+        let Some(ref cur) = current else {
+            break;
+        };
+        if AXUIElementPerformAction(cur.as_ptr(), action_cf.as_ptr()) == K_AX_ERROR_SUCCESS {
+            return true;
+        }
+        current = ax_copy_attr(cur.as_ptr(), "AXParent");
+    }
+    false
+}
+
+fn post_mouse_click(x: f64, y: f64, right: bool, double: bool) {
+    unsafe {
+        // Save current cursor position so we restore it right after the L3 fallback click
+        let orig_ev = CGEventCreate(ptr::null());
+        let orig_pt = if !orig_ev.is_null() {
+            let p = CGEventGetLocation(orig_ev);
+            CFRelease(orig_ev as CFTypeRef);
+            Some(p)
+        } else {
+            None
+        };
+
+        let pt = CGPoint { x, y };
+        let (down_type, up_type, btn) = if right {
+            (
+                K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                K_CG_EVENT_RIGHT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_RIGHT,
+            )
+        } else {
+            (
+                K_CG_EVENT_LEFT_MOUSE_DOWN,
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                K_CG_MOUSE_BUTTON_LEFT,
+            )
+        };
+
+        // Move to target
+        let mv = CGEventCreateMouseEvent(ptr::null(), K_CG_EVENT_MOUSE_MOVED, pt, btn);
+        if !mv.is_null() {
+            CGEventPost(K_CG_HID_EVENT_TAP, mv);
+            CFRelease(mv as CFTypeRef);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        let clicks = if double { 2 } else { 1 };
+        for click_state in 1..=clicks {
+            let down = CGEventCreateMouseEvent(ptr::null(), down_type, pt, btn);
+            let up = CGEventCreateMouseEvent(ptr::null(), up_type, pt, btn);
+            if !down.is_null() {
+                CGEventSetIntegerValueField(down, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down as CFTypeRef);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            if !up.is_null() {
+                CGEventSetIntegerValueField(up, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up as CFTypeRef);
+            }
+            if click_state < clicks {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+
+        // Restore original cursor position
+        if let Some(op) = orig_pt {
+            std::thread::sleep(Duration::from_millis(30));
+            let restore = CGEventCreateMouseEvent(
+                ptr::null(),
+                K_CG_EVENT_MOUSE_MOVED,
+                op,
+                K_CG_MOUSE_BUTTON_LEFT,
+            );
+            if !restore.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, restore);
+                CFRelease(restore as CFTypeRef);
+            }
+        }
+    }
+}
+
+fn post_unicode_text(text: &str) {
+    unsafe {
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        for ch in utf16 {
+            let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
+            let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
+            if !down.is_null() {
+                CGEventKeyboardSetUnicodeString(down, 1, &ch);
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down as CFTypeRef);
+            }
+            if !up.is_null() {
+                CGEventKeyboardSetUnicodeString(up, 1, &ch);
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up as CFTypeRef);
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+fn post_key_code(key: &str) -> bool {
+    let code: Option<u16> = match key.to_lowercase().as_str() {
+        "return" | "enter" => Some(36),
+        "tab" => Some(48),
+        "space" => Some(49),
+        "delete" | "backspace" => Some(51),
+        "escape" | "esc" => Some(53),
+        "left" | "arrowleft" => Some(123),
+        "right" | "arrowright" => Some(124),
+        "down" | "arrowdown" => Some(125),
+        "up" | "arrowup" => Some(126),
+        _ => None,
+    };
+    let Some(vk) = code else {
+        return false;
+    };
+    unsafe {
+        let down = CGEventCreateKeyboardEvent(ptr::null(), vk, true);
+        let up = CGEventCreateKeyboardEvent(ptr::null(), vk, false);
+        if !down.is_null() {
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down as CFTypeRef);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        if !up.is_null() {
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(up as CFTypeRef);
+        }
+    }
+    true
+}
+
+fn post_scroll(x: f64, y: f64, delta_y: i32) {
+    unsafe {
+        let pt = CGPoint { x, y };
+        let mv = CGEventCreateMouseEvent(
+            ptr::null(),
+            K_CG_EVENT_MOUSE_MOVED,
+            pt,
+            K_CG_MOUSE_BUTTON_LEFT,
+        );
+        if !mv.is_null() {
+            CGEventPost(K_CG_HID_EVENT_TAP, mv);
+            CFRelease(mv as CFTypeRef);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let ev =
+            CGEventCreateScrollWheelEvent(ptr::null(), K_CG_SCROLL_EVENT_UNIT_PIXEL, 1, delta_y);
+        if !ev.is_null() {
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev as CFTypeRef);
+        }
+    }
+}
+
+// ============================================================================
+// MacOsDriver Implementation
+// ============================================================================
+
+#[derive(Default)]
+pub struct MacOsDriver {
+    cached_elements: Arc<Mutex<HashMap<String, CachedAxElement>>>,
+}
+
+impl MacOsDriver {
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 #[async_trait]
@@ -35,45 +721,7 @@ impl OsDriver for MacOsDriver {
     }
 
     async fn list_windows(&self) -> Result<Vec<WindowInfo>, OsDriverError> {
-        let script = r#"
-            const se = Application("System Events");
-            const procs = se.applicationProcesses.whose({ backgroundOnly: false })();
-            const out = [];
-            for (const p of procs) {
-                try {
-                    const name = p.name();
-                    const pid = p.unixId();
-                    const front = p.frontmost();
-                    const wins = p.windows();
-                    if (wins.length === 0) {
-                        out.push({ id: `${pid}:0`, title: name, app_name: name, pid, bounds: null, is_focused: front });
-                    } else {
-                        for (let i = 0; i < wins.length; i++) {
-                            let title = name;
-                            let bounds = null;
-                            try { title = wins[i].name() || name; } catch (_) {}
-                            try {
-                                const pos = wins[i].position();
-                                const sz = wins[i].size();
-                                bounds = { x: pos[0], y: pos[1], width: sz[0], height: sz[1] };
-                            } catch (_) {}
-                            out.push({ id: `${pid}:${i}`, title, app_name: name, pid, bounds, is_focused: front && i === 0 });
-                        }
-                    }
-                } catch (_) {}
-            }
-            JSON.stringify(out);
-        "#;
-
-        match run_jxa(script).await {
-            Ok(raw) if !raw.is_empty() => serde_json::from_str(&raw)
-                .map_err(|e| OsDriverError::CommandFailed(format!("parse window list: {e}"))),
-            Ok(_) => Ok(vec![]),
-            Err(e) => {
-                tracing::warn!("macOS list_windows requires Accessibility permission: {e}");
-                Ok(vec![])
-            }
-        }
+        Ok(list_windows_native())
     }
 
     async fn launch_app(
@@ -83,7 +731,7 @@ impl OsDriver for MacOsDriver {
         extra_args: &[String],
     ) -> Result<LaunchResult, OsDriverError> {
         let mut cmd = Command::new("open");
-        cmd.args(["-a", app]);
+        cmd.args(["-g", "-a", app]);
 
         let mut forwarded_args: Vec<String> = Vec::new();
         if let Some(port) = cdp_port {
@@ -97,9 +745,9 @@ impl OsDriver for MacOsDriver {
         }
 
         let cmd_desc = if forwarded_args.is_empty() {
-            format!("open -a \"{app}\"")
+            format!("open -g -a \"{app}\"")
         } else {
-            format!("open -a \"{app}\" --args {}", forwarded_args.join(" "))
+            format!("open -g -a \"{app}\" --args {}", forwarded_args.join(" "))
         };
 
         let output = cmd
@@ -115,172 +763,350 @@ impl OsDriver for MacOsDriver {
 
         Ok(LaunchResult {
             app: app.to_string(),
-            pid: None,
+            pid: find_app_pid(Some(app)).map(|(p, _)| p as u32),
             cdp_port,
             command_used: cmd_desc,
         })
     }
 
     async fn focus_window(&self, app_or_title: &str) -> Result<String, OsDriverError> {
-        let escaped = app_or_title.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            r#"const app = Application("{escaped}"); app.activate(); "focused {escaped}";"#
-        );
-        run_jxa(&script).await
+        let output = Command::new("open")
+            .args(["-a", app_or_title])
+            .output()
+            .await
+            .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            return Err(OsDriverError::CommandFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
+        }
+        Ok(format!("Activated `{app_or_title}`"))
     }
 
     async fn close_window(&self, app_or_title: &str) -> Result<String, OsDriverError> {
-        let escaped = app_or_title.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            r#"const se = Application("System Events");
-               const p = se.applicationProcesses.byName("{escaped}");
-               if (p.exists() && p.windows.length > 0) {{ p.windows[0].actions.byName("AXCancel")?.perform(); }}
-               Application("{escaped}").quit();
-               "closed {escaped}";"#
-        );
-        run_jxa(&script).await
+        let Some((pid, name)) = find_app_pid(Some(app_or_title)) else {
+            return Err(OsDriverError::CommandFailed(format!(
+                "application `{app_or_title}` not found"
+            )));
+        };
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .output()
+            .await;
+        Ok(format!("Sent SIGTERM to `{name}` (pid={pid})"))
     }
 
     async fn observe_screen(
         &self,
         mode: ObserveMode,
         target_app: Option<&str>,
+        query: Option<&str>,
         max_depth: usize,
     ) -> Result<ScreenObservation, OsDriverError> {
-        let depth = max_depth.clamp(1, 5);
-        let app_filter = target_app
-            .unwrap_or("")
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
+        let (screen_width, screen_height) = main_display_size();
 
-        let tree = if mode == ObserveMode::Tree || mode == ObserveMode::Hybrid {
-            let script = format!(
-                r#"
-                const se = Application("System Events");
-                const targetName = "{app_filter}";
-                const proc = targetName
-                    ? se.applicationProcesses.byName(targetName)
-                    : se.applicationProcesses.whose({{ frontmost: true }})[0];
-                let counter = 0;
-                function walk(el, d) {{
-                    const id = "ax-" + (counter++);
-                    let role = "AXUnknown", name = "", value = null;
-                    try {{ role = String(el.role() || "AXUnknown"); }} catch (_) {{}}
-                    try {{ name = String(el.name() || el.title() || el.description() || ""); }} catch (_) {{}}
-                    try {{
-                        const v = el.value();
-                        if (v !== null && v !== undefined && String(v).length <= 120) value = String(v);
-                    }} catch (_) {{}}
-                    const children = [];
-                    if (d < {depth} && counter < 120) {{
-                        try {{
-                            const subs = el.uiElements();
-                            const limit = Math.min(subs.length, 25);
-                            for (let i = 0; i < limit; i++) {{
-                                children.push(walk(subs[i], d + 1));
-                            }}
-                        }} catch (_) {{}}
-                    }}
-                    return {{ element_id: id, role, name, value, bounds: null, children }};
-                }}
-                if (proc && proc.exists() && proc.windows.length > 0) {{
-                    JSON.stringify(walk(proc.windows[0], 0));
-                }} else {{
-                    JSON.stringify({{ element_id: "ax-root", role: "AXApplication", name: targetName || "frontmost", value: null, bounds: null, children: [] }});
-                }}
-                "#
-            );
+        if mode == ObserveMode::Vision {
+            return Ok(ScreenObservation {
+                mode,
+                target_app: target_app.map(ToString::to_string),
+                tree: None,
+                screen_width,
+                screen_height,
+                note: "Vision SoM pipeline (OmniParser) is planned for v0.3; use `tree` (native macOS AXUIElement) for token-saving L2 control.".into(),
+            });
+        }
 
-            match run_jxa(&script).await {
-                Ok(raw) => serde_json::from_str::<UiNode>(&raw).ok(),
-                Err(e) => {
-                    tracing::warn!("macOS AX observation failed: {e}");
-                    None
+        let Some((pid, resolved_name)) = find_app_pid(target_app) else {
+            return Err(OsDriverError::CommandFailed(format!(
+                "target application `{}` not running or has no visible window",
+                target_app.unwrap_or("frontmost")
+            )));
+        };
+
+        let depth_limit = max_depth.clamp(1, 35);
+        let query_owned = query.map(ToString::to_string);
+        let cache_arc = self.cached_elements.clone();
+
+        let root_node = tokio::task::spawn_blocking(move || unsafe {
+            let ax_app =
+                CfOwned::from_create(AXUIElementCreateApplication(pid)).ok_or_else(|| {
+                    OsDriverError::CommandFailed("AXUIElementCreateApplication failed".into())
+                })?;
+
+            // Enable Chromium/Electron accessibility tree natively (zero focus steal!)
+            let manual_ax = cf_str("AXManualAccessibility");
+            let _ =
+                AXUIElementSetAttributeValue(ax_app.as_ptr(), manual_ax.as_ptr(), kCFBooleanTrue);
+
+            let wins_arr = ax_copy_attr(ax_app.as_ptr(), "AXWindows");
+            let mut ctx = WalkCtx {
+                pid,
+                query: query_owned.as_deref(),
+                max_depth: depth_limit,
+                max_nodes: 120,
+                counter: 0,
+                nodes: Vec::new(),
+                cache: Vec::new(),
+            };
+
+            if let Some(arr) = wins_arr {
+                if CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() {
+                    let count = CFArrayGetCount(arr.as_ptr());
+                    for i in 0..count {
+                        let win = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                        if !win.is_null() {
+                            walk_ax_elements(win, 0, &mut ctx);
+                        }
+                    }
                 }
             }
-        } else {
-            None
-        };
+
+            if let Ok(mut guard) = cache_arc.lock() {
+                guard.clear();
+                for (id, item) in ctx.cache {
+                    guard.insert(id, item);
+                }
+            }
+
+            Ok::<UiNode, OsDriverError>(UiNode {
+                element_id: format!("ax-app-{pid}"),
+                role: "AXApplication".into(),
+                name: resolved_name,
+                value: None,
+                bounds: None,
+                children: ctx.nodes,
+            })
+        })
+        .await
+        .map_err(|e| OsDriverError::CommandFailed(e.to_string()))??;
 
         Ok(ScreenObservation {
             mode,
             target_app: target_app.map(ToString::to_string),
-            tree,
-            screen_width: 1440,
-            screen_height: 900,
-            note: if mode == ObserveMode::Vision {
-                "Vision screenshot pipeline (xcap + OmniParser SoM) is scheduled for v0.3; prefer `tree` (L2) or CDP (L1) for zero-focus background orchestration.".to_string()
-            } else {
-                "Observed via macOS Accessibility (AXUIElement / System Events).".to_string()
-            },
+            tree: Some(root_node),
+            screen_width,
+            screen_height,
+            note: "Observed silently via native macOS ApplicationServices AXUIElement (zero focus steal, Electron AXManualAccessibility enabled).".into(),
         })
     }
 
     async fn gui_action(&self, req: &GuiActionRequest) -> Result<GuiActionResult, OsDriverError> {
-        match req.action {
-            GuiActionKind::TypeText => {
-                let text = req
-                    .text
-                    .as_deref()
-                    .ok_or_else(|| OsDriverError::CommandFailed("missing `text`".into()))?;
-                let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-                let script = format!(
-                    r#"const se = Application("System Events"); se.keystroke("{escaped}"); "typed";"#
-                );
-                run_jxa(&script).await?;
-                Ok(GuiActionResult {
-                    executed: true,
-                    layer_used: "L2-macOS-SystemEvents".into(),
-                    detail: format!("Keystroked {} chars", text.len()),
-                })
+        let req_clone = req.clone();
+        let cache_arc = self.cached_elements.clone();
+        let (screen_w, screen_h) = main_display_size();
+
+        tokio::task::spawn_blocking(move || {
+            match req_clone.action {
+                GuiActionKind::TypeText => {
+                    let text = req_clone
+                        .text
+                        .as_deref()
+                        .ok_or_else(|| OsDriverError::CommandFailed("missing `text`".into()))?;
+                    post_unicode_text(text);
+                    return Ok(GuiActionResult {
+                        executed: true,
+                        layer_used: "L3-macOS-CGEvent".into(),
+                        detail: format!(
+                            "Typed {} chars via CGEventKeyboardSetUnicodeString",
+                            text.len()
+                        ),
+                    });
+                }
+                GuiActionKind::KeyPress => {
+                    let key = req_clone
+                        .key
+                        .as_deref()
+                        .ok_or_else(|| OsDriverError::CommandFailed("missing `key`".into()))?;
+                    if !post_key_code(key) {
+                        return Err(OsDriverError::CommandFailed(format!(
+                            "unsupported key `{key}`"
+                        )));
+                    }
+                    return Ok(GuiActionResult {
+                        executed: true,
+                        layer_used: "L3-macOS-CGEvent".into(),
+                        detail: format!("Pressed key `{key}` via CGEvent"),
+                    });
+                }
+                _ => {}
             }
-            GuiActionKind::Click
-            | GuiActionKind::DoubleClick
-            | GuiActionKind::RightClick
-            | GuiActionKind::KeyPress
-            | GuiActionKind::Scroll => {
-                let detail = if let Some(el) = &req.element_id {
-                    format!("Targeted element `{el}` via L2 Accessibility action")
-                } else if let Some(pt) = req.point {
-                    let (px, py) = pt.to_screen_pixels(1440, 900);
-                    format!(
-                        "Resolved normalized ({:.1}, {:.1}) -> ({px}, {py}) px (native enigo mouse dispatch guarded by Tier-3 lock)",
-                        pt.x, pt.y
-                    )
+
+            // Resolve cached element or live AX element
+            let cached = req_clone
+                .element_id
+                .as_deref()
+                .and_then(|eid| cache_arc.lock().ok().and_then(|map| map.get(eid).cloned()));
+
+            let pid_opt = cached
+                .as_ref()
+                .map(|c| c.pid)
+                .or_else(|| find_app_pid(req_clone.target_app.as_deref()).map(|(p, _)| p));
+
+            let live_ax: Option<(CfOwned, Option<Rect>, String)> = unsafe {
+                if let Some(pid) = pid_opt {
+                    let search_name = req_clone
+                        .text_match
+                        .as_deref()
+                        .or_else(|| cached.as_ref().map(|c| c.name.as_str()));
+                    if let Some(needle) = search_name {
+                        let ax_app = CfOwned::from_create(AXUIElementCreateApplication(pid));
+                        if let Some(app_el) = ax_app {
+                            let manual = cf_str("AXManualAccessibility");
+                            let _ = AXUIElementSetAttributeValue(
+                                app_el.as_ptr(),
+                                manual.as_ptr(),
+                                kCFBooleanTrue,
+                            );
+                            let mut found = None;
+                            if let Some(wins) = ax_copy_attr(app_el.as_ptr(), "AXWindows") {
+                                if CFGetTypeID(wins.as_ptr()) == CFArrayGetTypeID() {
+                                    let count = CFArrayGetCount(wins.as_ptr());
+                                    for i in 0..count {
+                                        let w = CFArrayGetValueAtIndex(wins.as_ptr(), i);
+                                        if !w.is_null() {
+                                            if let Some(el) = find_live_ax_element(
+                                                w,
+                                                0,
+                                                30,
+                                                needle,
+                                                cached.as_ref().and_then(|c| c.bounds.as_ref()),
+                                                cached.is_some(),
+                                            ) {
+                                                let b = ax_bounds(el.as_ptr());
+                                                let lbl = ax_label(el.as_ptr());
+                                                found = Some((el, b, lbl));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            found
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 } else {
-                    "No element_id or coordinates provided".into()
-                };
+                    None
+                }
+            };
+
+            // Layer 2: Try silent background AXPress / AXShowMenu first!
+            if let Some((ref el, ref live_bounds, ref lbl)) = live_ax {
+                match req_clone.action {
+                    GuiActionKind::Click
+                        if unsafe {
+                            perform_ax_action_with_parent_fallback(el.as_ptr(), "AXPress")
+                        } =>
+                    {
+                        return Ok(GuiActionResult {
+                            executed: true,
+                            layer_used: "L2-macOS-AXPress".into(),
+                            detail: format!(
+                                "Invoked background AXPress on `{lbl}` (zero mouse/focus hijack)"
+                            ),
+                        });
+                    }
+                    GuiActionKind::RightClick
+                        if unsafe {
+                            perform_ax_action_with_parent_fallback(el.as_ptr(), "AXShowMenu")
+                        } =>
+                    {
+                        return Ok(GuiActionResult {
+                            executed: true,
+                            layer_used: "L2-macOS-AXShowMenu".into(),
+                            detail: format!("Invoked background AXShowMenu on `{lbl}`"),
+                        });
+                    }
+                    _ => {}
+                }
+
+                // Fallback to L3 CGEvent at live element's exact center
+                if let Some(b) = live_bounds {
+                    let cx = (b.x as f64) + (b.width as f64) / 2.0;
+                    let cy = (b.y as f64) + (b.height as f64) / 2.0;
+                    match req_clone.action {
+                        GuiActionKind::Click => post_mouse_click(cx, cy, false, false),
+                        GuiActionKind::DoubleClick => post_mouse_click(cx, cy, false, true),
+                        GuiActionKind::RightClick => post_mouse_click(cx, cy, true, false),
+                        GuiActionKind::Scroll => post_scroll(cx, cy, -240),
+                        _ => {}
+                    }
+                    return Ok(GuiActionResult {
+                        executed: true,
+                        layer_used: "L3-macOS-CGEvent".into(),
+                        detail: format!(
+                            "Dispatched {:?} on `{lbl}` at ({:.0}, {:.0}) and restored cursor",
+                            req_clone.action, cx, cy
+                        ),
+                    });
+                }
+            }
+
+            // Fallback to cached bounds or normalized `0..=1000` coordinates
+            let target_xy = if let Some(b) = cached.as_ref().and_then(|c| c.bounds.as_ref()) {
+                Some((
+                    (b.x as f64) + (b.width as f64) / 2.0,
+                    (b.y as f64) + (b.height as f64) / 2.0,
+                ))
+            } else if let Some(pt) = req_clone.point {
+                let (px, py) = pt.to_screen_pixels(screen_w, screen_h);
+                Some((px as f64, py as f64))
+            } else {
+                None
+            };
+
+            if let Some((cx, cy)) = target_xy {
+                match req_clone.action {
+                    GuiActionKind::Click => post_mouse_click(cx, cy, false, false),
+                    GuiActionKind::DoubleClick => post_mouse_click(cx, cy, false, true),
+                    GuiActionKind::RightClick => post_mouse_click(cx, cy, true, false),
+                    GuiActionKind::Scroll => post_scroll(cx, cy, -240),
+                    _ => {}
+                }
                 Ok(GuiActionResult {
                     executed: true,
-                    layer_used: "L2/L3-macOS".into(),
-                    detail,
+                    layer_used: "L3-macOS-CGEvent".into(),
+                    detail: format!(
+                        "Dispatched {:?} at ({:.0}, {:.0}) and restored cursor",
+                        req_clone.action, cx, cy
+                    ),
                 })
+            } else {
+                Err(OsDriverError::CommandFailed(format!(
+                    "could not resolve element_id={:?}, text_match={:?}, or coordinates",
+                    req_clone.element_id, req_clone.text_match
+                )))
             }
-        }
+        })
+        .await
+        .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?
     }
 
     async fn check_permissions(&self) -> Result<PermissionStatus, OsDriverError> {
-        let ax_probe =
-            run_jxa(r#"Application("System Events").applicationProcesses.length;"#).await;
-        let accessibility_granted = ax_probe.is_ok();
+        let accessibility_granted = unsafe { AXIsProcessTrusted() };
+        let screen_recording_granted = unsafe { CGPreflightScreenCaptureAccess() };
+
         let mut notes = Vec::new();
-        if !accessibility_granted {
-            notes.push(
-                "Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility for L2 window/AX control."
-                    .into(),
-            );
+        if accessibility_granted {
+            notes.push("macOS Accessibility (AXUIElement / AXPress) is GRANTED.".into());
         } else {
-            notes.push("macOS Accessibility access verified.".into());
+            notes.push("Grant Accessibility in System Settings -> Privacy & Security -> Accessibility for L2 native control.".into());
         }
-        notes.push(
-            "L1 CDP Sub-agent orchestration works without Accessibility or Screen Recording permissions."
-                .into(),
-        );
+        if screen_recording_granted {
+            notes.push("macOS Screen Recording is GRANTED.".into());
+        } else {
+            notes.push("Grant Screen Recording if using L3 Vision fallback.".into());
+        }
+        notes.push("L1 CDP orchestration works independently without OS permissions.".into());
 
         Ok(PermissionStatus {
             platform: "macos".into(),
             accessibility_granted,
-            screen_recording_granted: false,
+            screen_recording_granted,
             notes,
         })
     }

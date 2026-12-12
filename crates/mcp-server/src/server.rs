@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use cue_cdp_agent::{DispatchRequest, SubAgentOrchestrator};
+use cue_cdp_agent::{
+    observe_cdp_dom, perform_cdp_action, CdpDomActionRequest, DispatchRequest, SubAgentOrchestrator,
+};
 use cue_os_driver::{GuiActionKind, GuiActionRequest, NormalizedPoint, ObserveMode, OsDriver};
 use rmcp::{handler::server::wrapper::Parameters, schemars, tool, tool_router};
 use serde::Deserialize;
@@ -63,7 +65,10 @@ pub struct ObserveScreenParams {
     /// Optional target application name to scope the observation.
     #[serde(default)]
     pub target_app: Option<String>,
-    /// Maximum Accessibility tree traversal depth (1..=5, default: 3).
+    /// Optional substring query to filter AX elements (e.g. "软件设计师", "下载").
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Maximum Accessibility tree traversal depth (1..=35, default: 22 for Electron AXWebArea).
     #[serde(default)]
     pub max_depth: Option<usize>,
 }
@@ -75,9 +80,12 @@ pub struct GuiActionParams {
     /// Optional target application name.
     #[serde(default)]
     pub target_app: Option<String>,
-    /// Preferred L2 Accessibility element ID from `observe_screen`.
+    /// Preferred L2 Accessibility element ID from `observe_screen` (e.g. "ax-12").
     #[serde(default)]
     pub element_id: Option<String>,
+    /// Optional visible label/text to match in the target app's live AX tree (e.g. "软件设计师", "下载").
+    #[serde(default)]
+    pub text_match: Option<String>,
     /// Optional normalized X coordinate in `0..=1000` (HiDPI-safe).
     #[serde(default)]
     pub x_norm: Option<f64>,
@@ -120,6 +128,44 @@ pub struct WaitTasksParams {
     /// Maximum wait timeout in milliseconds (default: 120000).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CdpObserveParams {
+    /// Target CDP ID from `list_cdp_targets` (e.g. "9222:PAGE_ID"), port ("9222"), or window title substring.
+    pub target_id: String,
+    /// Optional substring filter to locate specific visible elements (e.g. "软件设计师", "下载").
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Maximum number of DOM elements to return (1..=200, default: 60).
+    #[serde(default)]
+    pub max_elements: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CdpActionParams {
+    /// Target CDP ID from `list_cdp_targets`, port ("9222"), or window title substring.
+    pub target_id: String,
+    /// Action: "click", "double_click", "right_click", "hover", "type_text", "press_key", or "scroll".
+    pub action: String,
+    /// CSS selector (e.g. `[data-cue-id="cue-3"]` returned by `cdp_observe`).
+    #[serde(default)]
+    pub selector: Option<String>,
+    /// Visible text, title, or aria-label to match (e.g. "软件设计师", "资源声明.txt", "下载").
+    #[serde(default)]
+    pub text_match: Option<String>,
+    /// Require exact text equality instead of substring match (default: false).
+    #[serde(default)]
+    pub exact_match: Option<bool>,
+    /// Text to inject via CDP `Input.insertText` (for `type_text`, never touches OS clipboard).
+    #[serde(default)]
+    pub input_text: Option<String>,
+    /// Key name for `press_key` (e.g. "Enter", "Escape").
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Scroll delta Y in pixels (for `scroll`, default: 400).
+    #[serde(default)]
+    pub delta_y: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -227,7 +273,7 @@ impl CueMcpServer {
             "hybrid" => ObserveMode::Hybrid,
             _ => ObserveMode::Tree,
         };
-        let depth = params.max_depth.unwrap_or(3).clamp(1, 5);
+        let depth = params.max_depth.unwrap_or(22).clamp(1, 35);
 
         let _app_guard = match params.target_app.as_deref() {
             Some(app) => Some(self.locks.lock_app(app).await),
@@ -236,7 +282,12 @@ impl CueMcpServer {
 
         match self
             .os_driver
-            .observe_screen(mode, params.target_app.as_deref(), depth)
+            .observe_screen(
+                mode,
+                params.target_app.as_deref(),
+                params.query.as_deref(),
+                depth,
+            )
             .await
         {
             Ok(obs) => json!({ "ok": true, "observation": obs }).to_string(),
@@ -277,6 +328,7 @@ impl CueMcpServer {
             action,
             target_app: params.target_app,
             element_id: params.element_id,
+            text_match: params.text_match,
             point,
             text: params.text,
             key: params.key,
@@ -347,6 +399,62 @@ impl CueMcpServer {
             "tasks": results
         })
         .to_string()
+    }
+
+    #[tool(
+        description = "L1 Silent Electron/Chromium DOM Observation. Inspects visible interactive elements and text inside any CDP-enabled desktop app (e.g., BaiduNetdisk, Antigravity, Claude, Slack) without stealing OS focus or taking screenshots."
+    )]
+    async fn cdp_observe(&self, Parameters(params): Parameters<CdpObserveParams>) -> String {
+        if self.safety.is_killed() {
+            return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
+        }
+        let target = match self
+            .orchestrator
+            .resolve_target_info(&params.target_id)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+        };
+        let token = self.safety.child_token();
+        let limit = params.max_elements.unwrap_or(60).clamp(1, 200);
+        match observe_cdp_dom(&target, params.query.as_deref(), limit, token).await {
+            Ok(snapshot) => json!({ "ok": true, "snapshot": snapshot }).to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }
+
+    #[tool(
+        description = "L1 Silent Electron/Chromium GUI Action (Per-Target Serial). Clicks, double-clicks, right-clicks, hovers, types, presses keys, or scrolls inside any CDP-enabled desktop app via CDP input events — zero OS focus hijack, zero mouse cursor hijack, zero clipboard contention."
+    )]
+    async fn cdp_action(&self, Parameters(params): Parameters<CdpActionParams>) -> String {
+        if self.safety.is_killed() {
+            return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
+        }
+        let target = match self
+            .orchestrator
+            .resolve_target_info(&params.target_id)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return json!({ "ok": false, "error": e.to_string() }).to_string(),
+        };
+        let _guard = self.locks.lock_app(&target.target_id).await;
+        let token = self.safety.child_token();
+        let req = CdpDomActionRequest {
+            target_id: target.target_id.clone(),
+            action: params.action,
+            selector: params.selector,
+            text_match: params.text_match,
+            exact_match: params.exact_match.unwrap_or(false),
+            input_text: params.input_text,
+            key: params.key,
+            delta_y: params.delta_y,
+        };
+        match perform_cdp_action(&target, &req, token).await {
+            Ok(res) => json!({ "ok": true, "result": res }).to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
     }
 
     #[tool(

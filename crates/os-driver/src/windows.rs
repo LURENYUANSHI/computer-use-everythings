@@ -99,6 +99,7 @@ impl OsDriver for WindowsDriver {
         &self,
         mode: ObserveMode,
         target_app: Option<&str>,
+        _query: Option<&str>,
         _max_depth: usize,
     ) -> Result<ScreenObservation, OsDriverError> {
         Ok(ScreenObservation {

@@ -92,6 +92,8 @@ open -a "Claude" --args --remote-debugging-port=9223
 | --- | --- | --- | --- |
 | `exec_command` | L1 | 无锁完全并发 | 执行宿主机命令行，内置超时控制、取消令牌与高危命令拦截。 |
 | `list_cdp_targets` | L1 | 无锁完全并发 | 自动扫描本地端口，发现开启 CDP 调试接口的 AI 桌面应用与窗口。 |
+| `cdp_observe` | L1 | 无锁完全并发 | 后台静默扫描任意开启 CDP 的 Electron/Chromium 应用可见 DOM 交互元素（零抢焦点）。 |
+| `cdp_action` | L1 | 应用级串行 | 通过 CDP 事件后台静默点击、双击、右键、输入或滚动任意 Electron 桌面应用，不动真鼠标与剪贴板。 |
 | `dispatch_task` | L1 | 应用级串行 | 后台静默向目标 AI 桌面端注入 Prompt（不占剪贴板、不抢焦点）并立即返回 `task_id`。 |
 | `wait_tasks` | L1 | 无锁完全并发 | 并发监听多个 `task_id` 的“生成中 -> 稳定确认 -> 生成完毕”状态机，回收完整 Markdown 回复。 |
 | `window_control` | L1/L2 | 应用级串行 | 列举窗口、拉起应用（支持自动附带 `--remote-debugging-port`）、聚焦或关闭窗口。 |
