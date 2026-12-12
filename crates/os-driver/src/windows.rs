@@ -684,7 +684,10 @@ impl OsDriver for WindowsDriver {
                     GuiActionKind::RightClick => {
                         send_mouse_input_with_restore(cx, cy, true, false)
                     }
-                    GuiActionKind::Scroll => send_scroll_input(cx, cy, -240),
+                    GuiActionKind::Scroll => {
+                        let dy = req_clone.delta_y.unwrap_or(-700);
+                        send_scroll_input(cx, cy, dy);
+                    }
                     _ => {}
                 }
                 Ok(GuiActionResult {

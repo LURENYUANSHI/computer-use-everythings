@@ -126,6 +126,9 @@ pub struct GuiActionRequest {
     pub point: Option<NormalizedPoint>,
     pub text: Option<String>,
     pub key: Option<String>,
+    /// Scroll delta in pixels (negative = scroll down, positive = scroll up; default: -700).
+    #[serde(default)]
+    pub delta_y: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -74,6 +74,9 @@ pub struct ObserveScreenParams {
     /// Maximum Accessibility tree traversal depth (1..=35, default: 22 for Electron AXWebArea).
     #[serde(default)]
     pub max_depth: Option<usize>,
+    /// When true (default), returns an ultra-compact single-line-per-element text format (~85% fewer tokens, avoids tool output truncation). Set false for full JSON.
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -101,6 +104,9 @@ pub struct GuiActionParams {
     /// Key name (for `key_press`).
     #[serde(default)]
     pub key: Option<String>,
+    /// Scroll delta in pixels for `scroll` (negative = down, positive = up; default: -700 = ~1 viewport).
+    #[serde(default)]
+    pub delta_y: Option<i32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -376,6 +382,7 @@ impl CueMcpServer {
             None => None,
         };
 
+        let compact = params.compact.unwrap_or(true);
         match self
             .os_driver
             .observe_screen(
@@ -386,6 +393,7 @@ impl CueMcpServer {
             )
             .await
         {
+            Ok(obs) if compact => format_compact_observation(&obs),
             Ok(obs) => json!({ "ok": true, "observation": obs }).to_string(),
             Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
         }
@@ -440,6 +448,7 @@ impl CueMcpServer {
             point,
             text: params.text,
             key: params.key,
+            delta_y: params.delta_y,
         };
 
         // Tier-3 global serial lock protects real mouse/keyboard interactions
@@ -658,5 +667,90 @@ impl CueMcpServer {
             "tracked_app_locks": self.locks.tracked_app_locks()
         })
         .to_string()
+    }
+}
+
+/// Formats a `ScreenObservation` into an ultra-compact single-line-per-element text view
+/// (~85% fewer tokens than raw JSON, preventing LLM tool-output spill-to-disk).
+/// Coordinates `@(nx,ny)` are pre-normalized to `0..=1000` for immediate `gui_action` reuse.
+fn format_compact_observation(obs: &cue_os_driver::ScreenObservation) -> String {
+    let sw = obs.screen_width.max(1) as f64;
+    let sh = obs.screen_height.max(1) as f64;
+    let app = obs.target_app.as_deref().unwrap_or("frontmost");
+
+    let mut lines = Vec::new();
+    let count = obs.tree.as_ref().map(|t| t.children.len()).unwrap_or(0);
+    lines.push(format!(
+        "# Screen {}x{} | App: {} | Nodes: {} | Coords: 0..1000 normalized",
+        obs.screen_width, obs.screen_height, app, count
+    ));
+
+    if let Some(ref root) = obs.tree {
+        for node in &root.children {
+            let short_role = node.role.strip_prefix("AX").unwrap_or(&node.role);
+            let clean_name = node.name.replace('\n', " ");
+            if let Some(ref b) = node.bounds {
+                let nx = ((((b.x as f64) + (b.width as f64) / 2.0) / sw) * 1000.0)
+                    .clamp(0.0, 1000.0)
+                    .round() as i32;
+                let ny = ((((b.y as f64) + (b.height as f64) / 2.0) / sh) * 1000.0)
+                    .clamp(0.0, 1000.0)
+                    .round() as i32;
+                lines.push(format!(
+                    "[{}] {} \"{}\" @({},{})",
+                    node.element_id, short_role, clean_name, nx, ny
+                ));
+            } else {
+                lines.push(format!(
+                    "[{}] {} \"{}\"",
+                    node.element_id, short_role, clean_name
+                ));
+            }
+        }
+    } else {
+        lines.push(format!("Note: {}", obs.note));
+    }
+
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cue_os_driver::{Rect, ScreenObservation, UiNode};
+
+    #[test]
+    fn compact_observation_formats_normalized_centers_cleanly() {
+        let obs = ScreenObservation {
+            mode: ObserveMode::Tree,
+            target_app: Some("Google Chrome".into()),
+            tree: Some(UiNode {
+                element_id: "root".into(),
+                role: "AXApplication".into(),
+                name: "Google Chrome".into(),
+                value: None,
+                bounds: None,
+                children: vec![UiNode {
+                    element_id: "ax-0".into(),
+                    role: "AXLink".into(),
+                    name: "Reddit Post".into(),
+                    value: None,
+                    bounds: Some(Rect {
+                        x: 400,
+                        y: 450,
+                        width: 200,
+                        height: 100,
+                    }),
+                    children: vec![],
+                }],
+            }),
+            screen_width: 1000,
+            screen_height: 1000,
+            note: "ok".into(),
+        };
+
+        let out = format_compact_observation(&obs);
+        assert!(out.contains("# Screen 1000x1000 | App: Google Chrome | Nodes: 1"));
+        assert!(out.contains("[ax-0] Link \"Reddit Post\" @(500,500)"));
     }
 }

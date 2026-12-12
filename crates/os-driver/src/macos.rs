@@ -444,6 +444,16 @@ struct CachedAxElement {
     bounds: Option<Rect>,
 }
 
+fn role_priority(role: &str) -> u8 {
+    match role {
+        "AXButton" | "AXLink" | "AXTextField" | "AXTextArea" | "AXComboBox" | "AXCheckBox"
+        | "AXRadioButton" | "AXPopUpButton" | "AXMenuItem" => 3,
+        "AXHeading" | "AXCell" | "AXRow" => 2,
+        "AXStaticText" | "AXImage" => 1,
+        _ => 0,
+    }
+}
+
 struct WalkCtx<'a> {
     pid: i32,
     query: Option<&'a str>,
@@ -452,6 +462,23 @@ struct WalkCtx<'a> {
     counter: usize,
     nodes: Vec<UiNode>,
     cache: Vec<(String, CachedAxElement)>,
+    seen_pos: HashMap<(String, i32, i32), usize>,
+}
+
+unsafe fn find_first_web_area(el: AXUIElementRef, depth: usize) -> Option<CfOwned> {
+    if depth > 10 {
+        return None;
+    }
+    if ax_attr_string(el, "AXRole").as_deref() == Some("AXWebArea") {
+        CFRetain(el);
+        return Some(CfOwned(el));
+    }
+    for child in ax_children(el) {
+        if let Some(found) = find_first_web_area(child.as_ptr(), depth + 1) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 unsafe fn walk_ax_elements(el: AXUIElementRef, depth: usize, ctx: &mut WalkCtx<'_>) {
@@ -474,24 +501,44 @@ unsafe fn walk_ax_elements(el: AXUIElementRef, depth: usize, ctx: &mut WalkCtx<'
         .unwrap_or(true);
 
     if matches_query && has_valid_bounds && !label.is_empty() {
-        let id = format!("ax-{}", ctx.counter);
-        ctx.counter += 1;
-        ctx.cache.push((
-            id.clone(),
-            CachedAxElement {
-                pid: ctx.pid,
-                name: label.clone(),
-                bounds: bounds.clone(),
-            },
-        ));
-        ctx.nodes.push(UiNode {
-            element_id: id,
-            role,
-            name: label,
-            value: None,
-            bounds,
-            children: vec![],
-        });
+        // Deduplicate overlapping nodes with identical text (e.g. AXHeading + AXLink + AXStaticText)
+        // while keeping the highest-interactivity role (AXLink / AXButton > AXHeading > AXStaticText).
+        let (bx, by) = bounds
+            .as_ref()
+            .map(|b| (b.x / 8, b.y / 8))
+            .unwrap_or((0, 0));
+        let dedup_key = (label.clone(), bx, by);
+
+        if let Some(&existing_idx) = ctx.seen_pos.get(&dedup_key) {
+            if role_priority(&role) > role_priority(&ctx.nodes[existing_idx].role) {
+                ctx.nodes[existing_idx].role = role;
+                if bounds.is_some() {
+                    ctx.nodes[existing_idx].bounds = bounds.clone();
+                    ctx.cache[existing_idx].1.bounds = bounds;
+                }
+            }
+        } else {
+            let id = format!("ax-{}", ctx.counter);
+            ctx.counter += 1;
+            let idx = ctx.nodes.len();
+            ctx.seen_pos.insert(dedup_key, idx);
+            ctx.cache.push((
+                id.clone(),
+                CachedAxElement {
+                    pid: ctx.pid,
+                    name: label.clone(),
+                    bounds: bounds.clone(),
+                },
+            ));
+            ctx.nodes.push(UiNode {
+                element_id: id,
+                role,
+                name: label,
+                value: None,
+                bounds,
+                children: vec![],
+            });
+        }
     }
 
     for child in ax_children(el) {
@@ -552,6 +599,38 @@ unsafe fn find_live_ax_element(
 
 unsafe fn perform_ax_action_with_parent_fallback(el: AXUIElementRef, action_name: &str) -> bool {
     let action_cf = cf_str(action_name);
+
+    // For AXPress on non-interactive text/headings (e.g. AXHeading wrapping an AXLink in Chrome),
+    // prefer an interactive child or ancestor (AXLink / AXButton) so web navigation fires reliably.
+    if action_name == "AXPress" {
+        let role = ax_attr_string(el, "AXRole").unwrap_or_default();
+        if matches!(role.as_str(), "AXHeading" | "AXStaticText" | "AXImage") {
+            // 1. Check direct child AXLink / AXButton
+            for child in ax_children(el) {
+                let cr = ax_attr_string(child.as_ptr(), "AXRole").unwrap_or_default();
+                if matches!(cr.as_str(), "AXLink" | "AXButton")
+                    && AXUIElementPerformAction(child.as_ptr(), action_cf.as_ptr())
+                        == K_AX_ERROR_SUCCESS
+                {
+                    return true;
+                }
+            }
+            // 2. Check ancestor AXLink / AXButton up to 3 hops
+            let mut anc = ax_copy_attr(el, "AXParent");
+            for _ in 0..3 {
+                let Some(ref cur) = anc else { break };
+                let ar = ax_attr_string(cur.as_ptr(), "AXRole").unwrap_or_default();
+                if matches!(ar.as_str(), "AXLink" | "AXButton")
+                    && AXUIElementPerformAction(cur.as_ptr(), action_cf.as_ptr())
+                        == K_AX_ERROR_SUCCESS
+                {
+                    return true;
+                }
+                anc = ax_copy_attr(cur.as_ptr(), "AXParent");
+            }
+        }
+    }
+
     if AXUIElementPerformAction(el, action_cf.as_ptr()) == K_AX_ERROR_SUCCESS {
         return true;
     }
@@ -696,6 +775,15 @@ fn post_key_code(key: &str) -> bool {
 
 fn post_scroll(x: f64, y: f64, delta_y: i32) {
     unsafe {
+        let orig_ev = CGEventCreate(ptr::null());
+        let orig_pt = if !orig_ev.is_null() {
+            let p = CGEventGetLocation(orig_ev);
+            CFRelease(orig_ev as CFTypeRef);
+            Some(p)
+        } else {
+            None
+        };
+
         let pt = CGPoint { x, y };
         let mv = CGEventCreateMouseEvent(
             ptr::null(),
@@ -707,12 +795,26 @@ fn post_scroll(x: f64, y: f64, delta_y: i32) {
             CGEventPost(K_CG_HID_EVENT_TAP, mv);
             CFRelease(mv as CFTypeRef);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
         let ev =
             CGEventCreateScrollWheelEvent(ptr::null(), K_CG_SCROLL_EVENT_UNIT_PIXEL, 1, delta_y);
         if !ev.is_null() {
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev as CFTypeRef);
+        }
+
+        if let Some(op) = orig_pt {
+            std::thread::sleep(Duration::from_millis(15));
+            let restore = CGEventCreateMouseEvent(
+                ptr::null(),
+                K_CG_EVENT_MOUSE_MOVED,
+                op,
+                K_CG_MOUSE_BUTTON_LEFT,
+            );
+            if !restore.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, restore);
+                CFRelease(restore as CFTypeRef);
+            }
         }
     }
 }
@@ -862,18 +964,30 @@ impl OsDriver for MacOsDriver {
                 pid,
                 query: query_owned.as_deref(),
                 max_depth: depth_limit,
-                max_nodes: 120,
+                max_nodes: 90,
                 counter: 0,
                 nodes: Vec::new(),
                 cache: Vec::new(),
+                seen_pos: HashMap::new(),
             };
 
             if let Some(arr) = wins_arr {
                 if CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() {
                     let count = CFArrayGetCount(arr.as_ptr());
+                    let has_query = query_owned.as_deref().is_some_and(|q| !q.is_empty());
                     for i in 0..count {
                         let win = CFArrayGetValueAtIndex(arr.as_ptr(), i);
                         if !win.is_null() {
+                            // Without a query filter, prioritize AXWebArea (actual page content) first
+                            // so Chrome's 50 tabs/bookmarks don't crowd out tweets/posts!
+                            if !has_query {
+                                if let Some(web_area) = find_first_web_area(win, 0) {
+                                    walk_ax_elements(web_area.as_ptr(), 0, &mut ctx);
+                                    if ctx.nodes.len() >= 15 {
+                                        continue;
+                                    }
+                                }
+                            }
                             walk_ax_elements(win, 0, &mut ctx);
                         }
                     }
@@ -1050,7 +1164,10 @@ impl OsDriver for MacOsDriver {
                         GuiActionKind::Click => post_mouse_click(cx, cy, false, false),
                         GuiActionKind::DoubleClick => post_mouse_click(cx, cy, false, true),
                         GuiActionKind::RightClick => post_mouse_click(cx, cy, true, false),
-                        GuiActionKind::Scroll => post_scroll(cx, cy, -240),
+                        GuiActionKind::Scroll => {
+                            let dy = req_clone.delta_y.unwrap_or(-700);
+                            post_scroll(cx, cy, dy);
+                        }
                         _ => {}
                     }
                     return Ok(GuiActionResult {
