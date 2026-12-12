@@ -18,14 +18,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    SetCursorPos, SetForegroundWindow, DESKTOP_ACCESS_FLAGS, SM_CXSCREEN, SM_CYSCREEN, WM_CHAR,
-    WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    SetCursorPos, SetForegroundWindow, SM_CXSCREEN, SM_CYSCREEN, WM_CHAR, WM_CLOSE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP,
 };
 
 use crate::types::*;
 use crate::OsDriver;
 
-const DESKTOP_GENERIC_ALL: DESKTOP_ACCESS_FLAGS = 0x1000_0000;
+const DESKTOP_GENERIC_ALL: u32 = 0x1000_0000;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -518,20 +518,23 @@ impl OsDriver for WindowsDriver {
                 .map_err(|e| OsDriverError::CommandFailed(format!("UIA walker: {e}")))?;
             let scope = find_uia_root_for_app(&automation, target_owned.as_deref())?;
 
-            let mut ctx = UiaWalkCtx {
-                target_app: target_owned.as_deref(),
-                query: query_owned.as_deref(),
-                max_depth: depth_limit,
-                max_nodes: 120,
-                counter: 0,
-                nodes: Vec::new(),
-                cache: Vec::new(),
+            let (nodes, cache) = {
+                let mut ctx = UiaWalkCtx {
+                    target_app: target_owned.as_deref(),
+                    query: query_owned.as_deref(),
+                    max_depth: depth_limit,
+                    max_nodes: 120,
+                    counter: 0,
+                    nodes: Vec::new(),
+                    cache: Vec::new(),
+                };
+                walk_uia_tree(&walker, &scope, 0, &mut ctx);
+                (ctx.nodes, ctx.cache)
             };
-            walk_uia_tree(&walker, &scope, 0, &mut ctx);
 
             if let Ok(mut guard) = cache_arc.lock() {
                 guard.clear();
-                for (id, item) in ctx.cache {
+                for (id, item) in cache {
                     guard.insert(id, item);
                 }
             }
@@ -542,7 +545,7 @@ impl OsDriver for WindowsDriver {
                 name: target_owned.unwrap_or_else(|| "Desktop".into()),
                 value: None,
                 bounds: element_bounds(&scope),
-                children: ctx.nodes,
+                children: nodes,
             })
         })
         .await
