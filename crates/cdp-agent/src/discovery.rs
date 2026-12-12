@@ -1,8 +1,12 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
+use chromiumoxide::browser::Browser;
 use futures::future::join_all;
+use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
 
 use crate::profiles::AppProfile;
 
@@ -52,19 +56,134 @@ pub fn parse_ports_env() -> Vec<u16> {
     DEFAULT_CDP_PORTS.to_vec()
 }
 
-/// Concurrently probes local CDP debugging ports to discover Electron/Chromium AI desktop targets.
+/// Concurrently probes local CDP debugging ports AND modern Chrome `DevToolsActivePort` files
+/// to discover Electron/Chromium desktop & browser targets.
 pub async fn discover_targets(ports: &[u16]) -> Vec<CdpTargetInfo> {
-    let client = match Client::builder()
+    let client = Client::builder()
         .timeout(Duration::from_millis(400))
         .build()
-    {
-        Ok(c) => c,
-        Err(_) => return vec![],
+        .ok();
+
+    let http_fut = async {
+        let Some(ref c) = client else {
+            return vec![];
+        };
+        let probes = ports.iter().copied().map(|port| probe_port(c, port));
+        join_all(probes)
+            .await
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
     };
 
-    let probes = ports.iter().copied().map(|port| probe_port(&client, port));
-    let nested = join_all(probes).await;
-    nested.into_iter().flatten().collect()
+    let active_port_fut = discover_from_devtools_active_port();
+    let (mut targets, active_targets) = tokio::join!(http_fut, active_port_fut);
+
+    for t in active_targets {
+        if !targets
+            .iter()
+            .any(|existing| existing.target_id == t.target_id)
+        {
+            targets.push(t);
+        }
+    }
+    targets
+}
+
+fn candidate_devtools_active_port_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok();
+
+    if let Some(h) = home {
+        #[cfg(target_os = "macos")]
+        {
+            paths.push(h.join("Library/Application Support/Google/Chrome/DevToolsActivePort"));
+            paths.push(
+                h.join("Library/Application Support/Google/Chrome Canary/DevToolsActivePort"),
+            );
+            paths.push(h.join("Library/Application Support/Microsoft Edge/DevToolsActivePort"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                let base = PathBuf::from(local);
+                paths.push(base.join("Google/Chrome/User Data/DevToolsActivePort"));
+                paths.push(base.join("Microsoft/Edge/User Data/DevToolsActivePort"));
+            }
+            let _ = h;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            paths.push(h.join(".config/google-chrome/DevToolsActivePort"));
+            paths.push(h.join(".config/chromium/DevToolsActivePort"));
+        }
+    }
+    paths
+}
+
+async fn discover_from_devtools_active_port() -> Vec<CdpTargetInfo> {
+    if std::env::var("CUE_CHROME_AUTOCONNECT").as_deref() != Ok("1") {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for path in candidate_devtools_active_port_paths() {
+        let Ok(content) = tokio::fs::read_to_string(&path).await else {
+            continue;
+        };
+        let mut lines = content.lines();
+        let Some(port) = lines.next().and_then(|l| l.trim().parse::<u16>().ok()) else {
+            continue;
+        };
+        let Some(ws_path) = lines
+            .next()
+            .map(|l| l.trim())
+            .filter(|l| l.starts_with('/'))
+        else {
+            continue;
+        };
+        let browser_ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
+
+        let Ok(Ok((mut browser, mut handler))) = timeout(
+            Duration::from_millis(1200),
+            Browser::connect(&browser_ws_url),
+        )
+        .await
+        else {
+            continue;
+        };
+
+        let handler_task = tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                if ev.is_err() {
+                    break;
+                }
+            }
+        });
+
+        if let Ok(Ok(infos)) = timeout(Duration::from_millis(1200), browser.fetch_targets()).await {
+            for info in infos {
+                if info.r#type == "page" && !info.url.starts_with("devtools://") {
+                    let page_id: String = info.target_id.into();
+                    let profile = AppProfile::detect(&info.title, &info.url);
+                    out.push(CdpTargetInfo {
+                        target_id: format!("{port}:{page_id}"),
+                        port,
+                        page_id,
+                        title: info.title,
+                        url: info.url,
+                        profile_id: profile.id,
+                        browser_ws_url: browser_ws_url.clone(),
+                        page_ws_url: None,
+                    });
+                }
+            }
+        }
+        handler_task.abort();
+    }
+    out
 }
 
 async fn probe_port(client: &Client, port: u16) -> Vec<CdpTargetInfo> {

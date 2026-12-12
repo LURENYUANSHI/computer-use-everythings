@@ -76,7 +76,7 @@ pub async fn observe_cdp_dom(
         return Err(anyhow!("operation cancelled by kill switch"));
     }
 
-    let (browser, mut handler) = Browser::connect(&target.browser_ws_url)
+    let (mut browser, mut handler) = Browser::connect(&target.browser_ws_url)
         .await
         .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))?;
 
@@ -89,7 +89,12 @@ pub async fn observe_cdp_dom(
     });
 
     let res = async {
-        let pages = browser.pages().await.context("failed to list CDP pages")?;
+        let _ = browser.fetch_targets().await;
+        let mut pages = browser.pages().await.context("failed to list CDP pages")?;
+        if pages.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            pages = browser.pages().await.context("failed to list CDP pages")?;
+        }
         let page = select_page(&pages, target)
             .ok_or_else(|| anyhow!("no matching CDP page for target {}", target.target_id))?;
 
@@ -222,7 +227,7 @@ pub async fn perform_cdp_action(
         return Err(anyhow!("operation cancelled by kill switch"));
     }
 
-    let (browser, mut handler) = Browser::connect(&target.browser_ws_url)
+    let (mut browser, mut handler) = Browser::connect(&target.browser_ws_url)
         .await
         .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))?;
 
@@ -235,11 +240,35 @@ pub async fn perform_cdp_action(
     });
 
     let res = async {
-        let pages = browser.pages().await.context("failed to list CDP pages")?;
+        let action = req.action.to_lowercase();
+
+        if action == "new_tab" {
+            let url = req
+                .input_text
+                .as_deref()
+                .ok_or_else(|| anyhow!("`input_text` (URL) is required for new_tab"))?;
+            let page = browser
+                .new_page(url)
+                .await
+                .with_context(|| format!("failed to open CDP tab `{url}`"))?;
+            let tid: String = page.target_id().clone().into();
+            return Ok(CdpDomActionResult {
+                target_id: format!("{}:{tid}", target.port),
+                action,
+                matched_text: Some(url.to_string()),
+                click_point: None,
+                detail: format!("Opened background CDP tab `{url}` silently"),
+            });
+        }
+
+        let _ = browser.fetch_targets().await;
+        let mut pages = browser.pages().await.context("failed to list CDP pages")?;
+        if pages.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            pages = browser.pages().await.context("failed to list CDP pages")?;
+        }
         let page = select_page(&pages, target)
             .ok_or_else(|| anyhow!("no matching CDP page for target {}", target.target_id))?;
-
-        let action = req.action.to_lowercase();
 
         if action == "press_key" {
             let key = req
