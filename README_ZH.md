@@ -90,6 +90,7 @@ open -a "Claude" --args --remote-debugging-port=9223
 
 | Tool 名称 | 层级 | 并发锁层级 | 说明 |
 | --- | --- | --- | --- |
+| `preflight_permissions` | 核心 | 无锁完全并发 | **开局必调！** 启动时一次性检测并主动弹出系统无障碍/录屏权限授权引导，防止控制到一半被系统弹窗打断。 |
 | `exec_command` | L1 | 无锁完全并发 | 执行宿主机命令行，内置超时控制、取消令牌与高危命令拦截。 |
 | `list_cdp_targets` | L1 | 无锁完全并发 | 自动扫描本地端口，发现开启 CDP 调试接口的 AI 桌面应用与窗口。 |
 | `cdp_observe` | L1 | 无锁完全并发 | 后台静默扫描任意开启 CDP 的 Electron/Chromium 应用可见 DOM 交互元素（零抢焦点）。 |

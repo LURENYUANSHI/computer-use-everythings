@@ -29,6 +29,15 @@ document.getElementById('btn-check-perms').addEventListener('click', () => {
   callBackend('check_permissions', {}, document.getElementById('perm-output'));
 });
 
+document.getElementById('btn-request-perms').addEventListener('click', () => {
+  callBackend('request_permissions', { openSettings: true }, document.getElementById('perm-output'));
+});
+
+// Automatically run permission preflight immediately on window open
+window.addEventListener('DOMContentLoaded', () => {
+  callBackend('check_permissions', {}, document.getElementById('perm-output'));
+});
+
 document.getElementById('btn-scan-cdp').addEventListener('click', () => {
   callBackend('scan_cdp_targets', {}, document.getElementById('cdp-output'));
 });

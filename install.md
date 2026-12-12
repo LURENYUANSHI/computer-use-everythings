@@ -32,12 +32,19 @@
 
 ---
 
-## Step 2: Check OS Permissions
+## Step 2: Upfront OS Permission Preflight (Do This First!)
+
+Always verify and grant host permissions **up front** before running any GUI automation so workflows never pause mid-task for OS dialogs:
+
+```bash
+./target/release/cue-mcp --request-permissions
+```
 
 - **macOS**:
-  - For L2/L3 GUI control (`observe_screen`, `gui_action`), grant **Accessibility** and **Screen Recording** permissions to your terminal / `cue-mcp` / `cue-desktop` in:
-    `System Settings -> Privacy & Security -> Accessibility` & `Screen Recording`.
-  - Note: **L1 CDP Sub-agent orchestration** (`list_cdp_targets`, `dispatch_task`, `wait_tasks`) works **without** Accessibility or Screen Recording permissions!
+  - Automatically checks `AXIsProcessTrusted` (Accessibility) and `CGPreflightScreenCaptureAccess` (Screen Recording).
+  - If either is missing, immediately triggers the native macOS system prompt and opens `System Settings -> Privacy & Security`.
+  - Tip: Leader Agents should also call the `preflight_permissions` MCP tool at the start of a session before `observe_screen` or `gui_action`.
+  - Note: **L1 CDP Sub-agent orchestration** (`list_cdp_targets`, `cdp_observe`, `cdp_action`, `dispatch_task`, `wait_tasks`) works **without** Accessibility or Screen Recording permissions!
 - **Windows**:
   - Standard user privileges are sufficient for L1 CDP and L2 UIA on non-elevated apps. Run elevated only if targeting admin-level windows.
 

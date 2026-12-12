@@ -140,5 +140,7 @@ pub struct PermissionStatus {
     pub platform: String,
     pub accessibility_granted: bool,
     pub screen_recording_granted: bool,
+    pub all_granted: bool,
+    pub prompted: bool,
     pub notes: Vec<String>,
 }

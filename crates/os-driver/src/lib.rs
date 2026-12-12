@@ -55,6 +55,17 @@ pub trait OsDriver: Send + Sync {
     async fn gui_action(&self, req: &GuiActionRequest) -> Result<GuiActionResult, OsDriverError>;
 
     async fn check_permissions(&self) -> Result<PermissionStatus, OsDriverError>;
+
+    /// Upfront permission preflight: checks required host permissions and, when missing,
+    /// triggers native OS permission prompts (and optionally opens System Settings)
+    /// BEFORE any GUI automation starts so workflows never stall mid-task.
+    async fn request_permissions(
+        &self,
+        open_settings: bool,
+    ) -> Result<PermissionStatus, OsDriverError> {
+        let _ = open_settings;
+        self.check_permissions().await
+    }
 }
 
 /// Returns the platform-appropriate `OsDriver` implementation.

@@ -67,11 +67,21 @@ struct CGSize {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFBooleanTrue: CFBooleanRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFRelease(cf: CFTypeRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
+    fn CFDictionaryCreate(
+        allocator: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: CFIndex,
+        key_call_backs: *const c_void,
+        value_call_backs: *const c_void,
+    ) -> CFDictionaryRef;
     fn CFStringCreateWithCString(
         alloc: CFTypeRef,
         c_str: *const c_char,
@@ -93,7 +103,9 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
+    static kAXTrustedCheckOptionPrompt: CFStringRef;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
@@ -112,6 +124,7 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
@@ -1089,25 +1102,99 @@ impl OsDriver for MacOsDriver {
     async fn check_permissions(&self) -> Result<PermissionStatus, OsDriverError> {
         let accessibility_granted = unsafe { AXIsProcessTrusted() };
         let screen_recording_granted = unsafe { CGPreflightScreenCaptureAccess() };
-
-        let mut notes = Vec::new();
-        if accessibility_granted {
-            notes.push("macOS Accessibility (AXUIElement / AXPress) is GRANTED.".into());
-        } else {
-            notes.push("Grant Accessibility in System Settings -> Privacy & Security -> Accessibility for L2 native control.".into());
-        }
-        if screen_recording_granted {
-            notes.push("macOS Screen Recording is GRANTED.".into());
-        } else {
-            notes.push("Grant Screen Recording if using L3 Vision fallback.".into());
-        }
-        notes.push("L1 CDP orchestration works independently without OS permissions.".into());
-
-        Ok(PermissionStatus {
-            platform: "macos".into(),
+        Ok(build_macos_permission_status(
             accessibility_granted,
             screen_recording_granted,
-            notes,
-        })
+            false,
+        ))
+    }
+
+    async fn request_permissions(
+        &self,
+        open_settings: bool,
+    ) -> Result<PermissionStatus, OsDriverError> {
+        let mut accessibility_granted = unsafe { AXIsProcessTrusted() };
+        let mut screen_recording_granted = unsafe { CGPreflightScreenCaptureAccess() };
+        let mut prompted = false;
+
+        if !accessibility_granted {
+            prompted = true;
+            accessibility_granted = unsafe {
+                let keys = [kAXTrustedCheckOptionPrompt as CFTypeRef];
+                let values = [kCFBooleanTrue as CFTypeRef];
+                let dict = CFDictionaryCreate(
+                    ptr::null(),
+                    keys.as_ptr(),
+                    values.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                );
+                let trusted = AXIsProcessTrustedWithOptions(dict);
+                if !dict.is_null() {
+                    CFRelease(dict);
+                }
+                trusted
+            };
+        }
+
+        if !screen_recording_granted {
+            prompted = true;
+            screen_recording_granted = unsafe { CGRequestScreenCaptureAccess() };
+        }
+
+        if open_settings {
+            if !accessibility_granted {
+                let _ = Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                    .output()
+                    .await;
+            } else if !screen_recording_granted {
+                let _ = Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                    .output()
+                    .await;
+            }
+        }
+
+        Ok(build_macos_permission_status(
+            accessibility_granted,
+            screen_recording_granted,
+            prompted,
+        ))
+    }
+}
+
+fn build_macos_permission_status(
+    accessibility_granted: bool,
+    screen_recording_granted: bool,
+    prompted: bool,
+) -> PermissionStatus {
+    let mut notes = Vec::new();
+    if accessibility_granted {
+        notes.push("macOS Accessibility (AXUIElement / AXPress) is GRANTED.".into());
+    } else {
+        notes.push(
+            "MISSING Accessibility permission: grant access in System Settings -> Privacy & Security -> Accessibility before running L2/L3 GUI actions."
+                .into(),
+        );
+    }
+    if screen_recording_granted {
+        notes.push("macOS Screen Recording is GRANTED.".into());
+    } else {
+        notes.push(
+            "MISSING Screen Recording permission: grant access in System Settings -> Privacy & Security -> Screen Recording for full window titles & L3 Vision."
+                .into(),
+        );
+    }
+    notes.push("L1 CDP orchestration works independently without OS permissions.".into());
+
+    PermissionStatus {
+        platform: "macos".into(),
+        accessibility_granted,
+        screen_recording_granted,
+        all_granted: accessibility_granted && screen_recording_granted,
+        prompted,
+        notes,
     }
 }

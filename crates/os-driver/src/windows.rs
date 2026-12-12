@@ -132,6 +132,8 @@ impl OsDriver for WindowsDriver {
             platform: "windows".into(),
             accessibility_granted: true,
             screen_recording_granted: true,
+            all_granted: true,
+            prompted: false,
             notes: vec![
                 "Windows UIA and CDP are available for standard-privilege apps.".into(),
                 "Run elevated only if orchestrating Administrator-level desktop windows.".into(),

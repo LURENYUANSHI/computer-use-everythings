@@ -169,6 +169,16 @@ pub struct CdpActionParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PreflightPermissionsParams {
+    /// When true (default), triggers native OS permission prompts (e.g. macOS Accessibility & Screen Recording) immediately if missing.
+    #[serde(default)]
+    pub prompt: Option<bool>,
+    /// When true, automatically opens OS Privacy & Security settings to the missing permission pane.
+    #[serde(default)]
+    pub open_settings: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct KillSwitchParams {
     /// Action: "status" (default), "trigger" (emergency stop all tasks), or "reset".
     #[serde(default)]
@@ -180,6 +190,35 @@ pub struct KillSwitchParams {
 
 #[tool_router(server_handler)]
 impl CueMcpServer {
+    #[tool(
+        description = "Upfront Permission Preflight — CALL THIS FIRST before starting any L2/L3 GUI workflow. Checks host Accessibility & Screen Recording permissions and triggers native OS permission prompts up front so automation never stalls mid-task."
+    )]
+    async fn preflight_permissions(
+        &self,
+        Parameters(params): Parameters<PreflightPermissionsParams>,
+    ) -> String {
+        let should_prompt = params.prompt.unwrap_or(true);
+        let open_settings = params.open_settings.unwrap_or(false);
+        let res = if should_prompt {
+            self.os_driver.request_permissions(open_settings).await
+        } else {
+            self.os_driver.check_permissions().await
+        };
+        match res {
+            Ok(status) => json!({
+                "ok": status.all_granted,
+                "permissions": status,
+                "next_step": if status.all_granted {
+                    "All host permissions granted. Safe to proceed with L1/L2/L3 orchestration."
+                } else {
+                    "Grant the missing OS permissions now before invoking observe_screen or gui_action. (L1 CDP tools still work immediately.)"
+                }
+            })
+            .to_string(),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+        }
+    }
+
     #[tool(
         description = "L1 Lock-Free Shell Execution. Runs a command directly on the host OS with timeout, SafetyGuard high-risk interception, and Global Kill Switch cancellation."
     )]
@@ -262,6 +301,18 @@ impl CueMcpServer {
             return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
         }
 
+        if let Ok(perms) = self.os_driver.check_permissions().await {
+            if perms.platform == "macos" && !perms.accessibility_granted {
+                return json!({
+                    "ok": false,
+                    "needs_permission": true,
+                    "permissions": perms,
+                    "error": "Accessibility permission not granted yet. Call `preflight_permissions(prompt=true, open_settings=true)` first so the user grants permissions up front instead of mid-task."
+                })
+                .to_string();
+            }
+        }
+
         let mode = match params
             .mode
             .as_deref()
@@ -301,6 +352,18 @@ impl CueMcpServer {
     async fn gui_action(&self, Parameters(params): Parameters<GuiActionParams>) -> String {
         if self.safety.is_killed() {
             return json!({ "ok": false, "error": "Global Kill Switch is active" }).to_string();
+        }
+
+        if let Ok(perms) = self.os_driver.check_permissions().await {
+            if perms.platform == "macos" && !perms.accessibility_granted {
+                return json!({
+                    "ok": false,
+                    "needs_permission": true,
+                    "permissions": perms,
+                    "error": "Accessibility permission not granted yet. Call `preflight_permissions(prompt=true, open_settings=true)` first before executing GUI actions."
+                })
+                .to_string();
+            }
         }
 
         let action = match params.action.to_lowercase().as_str() {

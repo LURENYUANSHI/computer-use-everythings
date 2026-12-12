@@ -22,6 +22,15 @@ async fn check_permissions() -> Result<PermissionStatus, String> {
 }
 
 #[tauri::command]
+async fn request_permissions(open_settings: bool) -> Result<PermissionStatus, String> {
+    let driver = create_os_driver();
+    driver
+        .request_permissions(open_settings)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn scan_cdp_targets() -> Result<Vec<CdpTargetInfo>, String> {
     let ports = parse_ports_env();
     Ok(discover_targets(&ports).await)
@@ -115,6 +124,7 @@ fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             check_permissions,
+            request_permissions,
             scan_cdp_targets,
             launch_app_with_cdp,
             write_mcp_config

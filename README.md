@@ -119,6 +119,7 @@ Or auto-write the configuration using the built-in helper:
 
 | Tool | Layer | Concurrency Tier | Description |
 | --- | --- | --- | --- |
+| `preflight_permissions` | Core | Lock-Free | **Call first!** Verifies Accessibility & Screen Recording permissions and triggers native OS prompts up front so tasks never stall mid-run. |
 | `exec_command` | L1 | Lock-Free | Execute host shell commands with timeout, cancellation, and high-risk policy checks. |
 | `list_cdp_targets` | L1 | Lock-Free | Auto-discover running Electron/Chromium AI desktop windows listening on CDP ports. |
 | `cdp_observe` | L1 | Lock-Free | Silently inspect visible interactive DOM elements inside any CDP-enabled Electron/Chromium app (zero focus hijack). |

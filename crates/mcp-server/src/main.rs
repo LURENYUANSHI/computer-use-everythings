@@ -32,6 +32,10 @@ struct Cli {
     #[arg(long)]
     check_permissions: bool,
 
+    /// Proactively request missing host OS permissions (triggers native OS dialog & opens Privacy settings), then exit.
+    #[arg(long)]
+    request_permissions: bool,
+
     /// Print a ready-to-paste `mcpServers` JSON config snippet pointing to this binary, then exit.
     #[arg(long)]
     print_mcp_config: bool,
@@ -70,6 +74,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.request_permissions {
+        let driver = create_os_driver();
+        let status = driver.request_permissions(true).await?;
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+
     if cli.print_mcp_config {
         let exe_path = std::env::current_exe()
             .map(|p| p.display().to_string())
@@ -98,6 +109,27 @@ async fn main() -> Result<()> {
     }
 
     let os_driver = create_os_driver();
+
+    // Upfront startup permission preflight so missing permissions are surfaced immediately, not mid-task.
+    if let Ok(perms) = os_driver.check_permissions().await {
+        if !perms.all_granted {
+            tracing::warn!(
+                platform = %perms.platform,
+                accessibility = perms.accessibility_granted,
+                screen_recording = perms.screen_recording_granted,
+                "Host OS permissions incomplete at startup. Run `cue-mcp --request-permissions` or call `preflight_permissions` first."
+            );
+            if std::env::var("CUE_AUTO_REQUEST_PERMISSIONS").as_deref() == Ok("1") {
+                let _ = os_driver.request_permissions(false).await;
+            }
+        } else {
+            tracing::info!(
+                platform = %perms.platform,
+                "Startup permission preflight passed (Accessibility & Screen Recording granted)."
+            );
+        }
+    }
+
     let safety = SafetyGuard::with_default_gateway();
     let mcp_server = CueMcpServer::new(os_driver, safety);
 

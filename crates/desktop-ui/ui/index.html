@@ -25,10 +25,13 @@
     </nav>
 
     <section id="panel-1" class="card">
-      <h2>Step 1 — Host Permission Diagnostics</h2>
-      <p class="muted">L1 CDP orchestration works with zero extra OS permissions. Grant Accessibility permission for L2 native window/control automation.</p>
-      <button id="btn-check-perms" class="btn-primary">Run Permission Check</button>
-      <pre id="perm-output" class="console">Click "Run Permission Check" to inspect this host.</pre>
+      <h2>Step 1 — Upfront Host Permission Preflight</h2>
+      <p class="muted">Request Accessibility &amp; Screen Recording permissions right now so automation never gets interrupted mid-task. (L1 CDP tools work even before granting.)</p>
+      <div class="row" style="display:flex; gap:10px; flex-wrap:wrap;">
+        <button id="btn-request-perms" class="btn-primary">Request Permissions &amp; Open Settings</button>
+        <button id="btn-check-perms" class="btn-secondary">Re-Check Status</button>
+      </div>
+      <pre id="perm-output" class="console">Checking host permissions automatically...</pre>
     </section>
 
     <section id="panel-2" class="card hidden">

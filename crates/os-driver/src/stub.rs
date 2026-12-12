@@ -70,6 +70,8 @@ impl OsDriver for StubDriver {
             platform: std::env::consts::OS.into(),
             accessibility_granted: false,
             screen_recording_granted: false,
+            all_granted: false,
+            prompted: false,
             notes: vec!["L1 CDP & shell orchestration active on this OS.".into()],
         })
     }
