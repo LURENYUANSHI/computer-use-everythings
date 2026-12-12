@@ -10,22 +10,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fmt-and-clippy:
-    name: Format & Clippy
+  fmt:
+    name: Rustfmt
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+          components: rustfmt
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run clippy (core crates)
-        run: cargo clippy --workspace --exclude cue-desktop --all-targets -- -D warnings
 
-  test-core:
-    name: Test (${{ matrix.os }})
+  lint-and-test:
+    name: Clippy & Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -34,8 +31,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace tests (core crates)
-        run: cargo test --workspace --exclude cue-desktop
-      - name: Build cue-mcp binary
+      - name: Install Linux Tauri system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Run clippy across full workspace (including OS drivers & desktop-ui)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+      - name: Build release cue-mcp binary
         run: cargo build -p cue-mcp --release

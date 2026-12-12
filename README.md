@@ -7,9 +7,9 @@
 Turn every local GUI app on your machine — especially desktop AI clients (**Antigravity**, **Claude Desktop**, **Cursor**, **ChatGPT**) and productivity software (**Excel**, native macOS/Windows apps) — into concurrently orchestratable sub-agents and tools for your Leader Agent.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri-orange.svg)](#tech-stack)
+[![Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri-orange.svg)](#workspace-layout)
 [![MCP](https://img.shields.io/badge/Protocol-MCP%20(rmcp)-brightgreen.svg)](#mcp-tool-reference)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-lightgrey.svg)](#cross-platform-support)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-lightgrey.svg)](#roadmap)
 
 [English](README.md) · [简体中文](README_ZH.md) · [AI-First Install (`install.md`)](install.md) · [Architecture](ARCHITECTURE.md)
 
@@ -30,9 +30,10 @@ Traditional "Computer Use" agents hijack your mouse, fight you for window focus,
   - **L1 — Protocol & Process Layer (100% silent, cross-platform)**: Chrome DevTools Protocol (CDP) for Electron/Chromium AI apps, native shell execution, offline/COM/JXA Excel automation.
   - **L2 — OS Accessibility Tree Layer (background control-level)**: macOS `AXUIElement` / `AXPress` and Windows `UIA` (`InvokePattern` / `ValuePattern`) + `PostMessage`.
   - **L3 — Vision & Input Fallback**: Normalized `0..1000` coordinate actions (HiDPI-safe), element-first targeting, and globally serialized input fallback only when L1/L2 cannot reach custom-drawn UI.
-- **Built-In Safety & Remote Approval**:
-  - **Global Kill Switch** backed by Tokio `CancellationToken` to halt every queued or active task instantly.
-  - **High-Risk Interception Middleware** with pluggable IM gateways (**Feishu/Lark WebSocket**, **Telegram**, **WhatsApp**) for mobile command dispatch and interactive card approvals.
+- **Built-In Safety & Security Controls**:
+  - **Global Kill Switch** backed by Tokio `CancellationToken` to halt every queued or active task across all 12 tools (with out-of-band reset protection via `/admin/kill-switch` or Desktop UI so an LLM cannot self-reset).
+  - **Shell-Aware `SafetyGuard`** with quote/pipe/substitution parsing to block destructive commands (`rm -rf`, `find -delete`, piped shells, `sudo`/`su`, credential reads) without false positives on benign dev commands (`echo 'rm -rf /'`, `grep 'sudo'`), plus pluggable `ImGateway` trait (**Feishu/Lark** & **Telegram** card builders, fail-closed by default).
+  - **Hardened Streamable HTTP** with `Host` + `Origin` validation, mandatory Bearer token authentication, and loopback-only bind protection by default.
 - **Ultra-Low Onboarding Friction**:
   - **AI-First Setup**: Hand [`install.md`](install.md) directly to your AI assistant to build, launch apps with debugging ports, and configure MCP automatically.
   - **Tauri Desktop Wizard**: Lightweight 3-step onboarding UI + tray app (`crates/desktop-ui`).
@@ -122,15 +123,15 @@ Or auto-write the configuration using the built-in helper:
 | `preflight_permissions` | Core | Lock-Free | **Call first!** Verifies Accessibility & Screen Recording permissions and triggers native OS prompts up front so tasks never stall mid-run. |
 | `exec_command` | L1 | Lock-Free | Execute host shell commands with timeout, cancellation, and high-risk policy checks. |
 | `list_cdp_targets` | L1 | Lock-Free | Auto-discover running Electron/Chromium AI desktop windows listening on CDP ports. |
-| `cdp_observe` | L1 | Lock-Free | Silently inspect visible interactive DOM elements inside any CDP-enabled Electron/Chromium app (zero focus hijack). |
-| `cdp_action` | L1 | Per-Target Serial | Silently click, double-click, right-click, hover, type, or scroll inside any CDP-enabled desktop app via CDP events. |
+| `cdp_observe` | L1 | Per-Target Serial | Silently inspect visible interactive DOM elements (including open Shadow DOM) inside any CDP-enabled Electron/Chromium app (zero focus hijack). |
+| `cdp_action` | L1 | Per-Target Serial | Silently click, double-click, right-click, hover, type, press keys, scroll, or open `new_tab` inside any CDP-enabled desktop app via CDP events. |
 | `dispatch_task` | L1 | Per-Target Serial | Silently inject a prompt into a target AI desktop app (no clipboard, no focus hijack) and immediately return a `task_id`. |
 | `wait_tasks` | L1 | Lock-Free | Concurrently await one or more `task_id`s through the `Generating -> Stabilizing -> Completed` state machine and collect full Markdown replies. |
-| `window_control` | L1/L2 | Per-App Serial | List windows, launch apps (optionally with `--remote-debugging-port`), focus, or close windows. |
-| `observe_screen` | L2/L3 | Per-App / Global | Capture compact Accessibility Tree JSON (`tree`, default token-saver), `vision` metadata, or `hybrid`. |
-| `gui_action` | L2/L3 | Global Serial | Unified GUI action supporting `element_id` priority or `0..1000` normalized coordinates (HiDPI-safe). |
-| `excel_control` | L1/L2 | Lock-Free / Per-File / Per-App | Offline `.xlsx`/`.xls`/`.ods` read (`calamine`) & write/formulas (`umya-spreadsheet`), plus live Microsoft Excel automation (macOS AppleScript / Windows COM). |
-| `kill_switch` | Core | Immediate | Query, trigger, or reset the global emergency brake (`CancellationToken`) to abort all active operations. |
+| `window_control` | L1/L2 | Per-App / Global | List windows, launch apps (optionally with `--remote-debugging-port`), focus (Tier-2+3), or gracefully close windows. |
+| `observe_screen` | L2/L3 | Per-App Serial | Capture compact OS Accessibility text (`tree`, default token-saver), full JSON (`compact=false`), or `vision`/`hybrid` metadata. |
+| `gui_action` | L2/L3 | Per-App + Global Serial | Unified GUI action supporting `element_id` priority, `0..1000` normalized coordinates (HiDPI-safe), modifier key combos (`cmd+c`/`ctrl+a`), and cursor-restoring fallback. |
+| `excel_control` | L1/L2 | Per-File / Per-App Serial | Offline `.xlsx`/`.xls`/`.ods` read (`calamine`) & atomic write/formulas (`umya-spreadsheet`) with canonical path locking, plus live Microsoft Excel automation (macOS AppleScript / Windows COM). |
+| `kill_switch` | Core | Immediate | Query or trigger the global emergency brake (`CancellationToken`); reset requires out-of-band operator control. |
 
 ---
 

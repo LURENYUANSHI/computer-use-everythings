@@ -5,12 +5,32 @@ use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::input::InsertTextParams;
 use chromiumoxide::Page;
 use futures::StreamExt;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::CdpTargetInfo;
 use crate::profiles::AppProfile;
 use crate::state_machine::{DomObservation, StabilityTracker, TaskState};
+
+const CDP_OP_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn run_cancellable<T, Fut>(
+    cancel: &CancellationToken,
+    limit: Duration,
+    label: &str,
+    fut: Fut,
+) -> Result<T>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    tokio::select! {
+        _ = cancel.cancelled() => Err(anyhow!("cancelled during {label}")),
+        res = timeout(limit, fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow!("CDP operation `{label}` timed out after {}s", limit.as_secs())),
+        },
+    }
+}
 
 /// Executes a single silent background prompt dispatch & completion-wait cycle over CDP.
 ///
@@ -35,9 +55,13 @@ where
 
     on_state(TaskState::Dispatching);
 
-    let (browser, mut handler) = Browser::connect(&target.browser_ws_url)
-        .await
-        .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))?;
+    let (browser, mut handler) =
+        run_cancellable(&cancel, CDP_OP_TIMEOUT, "Browser::connect", async {
+            Browser::connect(&target.browser_ws_url)
+                .await
+                .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))
+        })
+        .await?;
 
     let handler_task = tokio::spawn(async move {
         while let Some(ev) = handler.next().await {
@@ -67,32 +91,51 @@ async fn execute_on_browser<F>(
 where
     F: FnMut(TaskState),
 {
-    let pages = browser.pages().await.context("failed to list CDP pages")?;
+    let pages = run_cancellable(&cancel, CDP_OP_TIMEOUT, "browser.pages", async {
+        browser.pages().await.context("failed to list CDP pages")
+    })
+    .await?;
 
     let page = select_page(&pages, target)
         .ok_or_else(|| anyhow!("no matching CDP page found for target {}", target.target_id))?;
 
     // 1. Capture baseline assistant messages before dispatching our prompt
-    let baseline = observe_dom(page, profile).await.unwrap_or(DomObservation {
+    let baseline = run_cancellable(&cancel, CDP_OP_TIMEOUT, "observe_dom(baseline)", async {
+        observe_dom(page, profile).await
+    })
+    .await
+    .unwrap_or(DomObservation {
         response_count: 0,
         latest_text: String::new(),
         is_generating: false,
     });
 
     // 2. Focus the DOM input inside the webview (no OS window activation!)
-    focus_input_dom(page, profile).await?;
+    run_cancellable(&cancel, CDP_OP_TIMEOUT, "focus_input_dom", async {
+        focus_input_dom(page, profile).await
+    })
+    .await?;
 
     // 3. Inject text silently via CDP Input.insertText (lock-free, no clipboard contention)
-    if let Err(err) = page
-        .execute(InsertTextParams::new(prompt.to_string()))
-        .await
-    {
+    let inserted = run_cancellable(&cancel, CDP_OP_TIMEOUT, "Input.insertText", async {
+        page.execute(InsertTextParams::new(prompt.to_string()))
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    })
+    .await;
+    if let Err(err) = inserted {
         tracing::warn!("CDP Input.insertText fallback to DOM injection: {err}");
-        inject_text_dom_fallback(page, profile, prompt).await?;
+        run_cancellable(&cancel, CDP_OP_TIMEOUT, "inject_text_dom_fallback", async {
+            inject_text_dom_fallback(page, profile, prompt).await
+        })
+        .await?;
     }
 
     // 4. Submit the prompt
-    submit_prompt_dom(page, profile).await?;
+    run_cancellable(&cancel, CDP_OP_TIMEOUT, "submit_prompt_dom", async {
+        submit_prompt_dom(page, profile).await
+    })
+    .await?;
     on_state(TaskState::Generating);
 
     // 5. Run Generating -> Stabilizing -> Completed state machine
@@ -128,7 +171,11 @@ where
             _ = sleep(poll_interval) => {}
         }
 
-        if let Ok(obs) = observe_dom(page, profile).await {
+        if let Ok(obs) = run_cancellable(&cancel, CDP_OP_TIMEOUT, "observe_dom(poll)", async {
+            observe_dom(page, profile).await
+        })
+        .await
+        {
             let next_state = tracker.update(&obs, started.elapsed().as_millis() as u64);
             if next_state != last_state {
                 last_state = next_state;
@@ -145,7 +192,6 @@ fn select_page<'a>(pages: &'a [Page], target: &CdpTargetInfo) -> Option<&'a Page
     pages
         .iter()
         .find(|p| p.target_id().as_ref() == target.page_id)
-        .or_else(|| pages.first())
 }
 
 async fn focus_input_dom(page: &Page, profile: &AppProfile) -> Result<()> {

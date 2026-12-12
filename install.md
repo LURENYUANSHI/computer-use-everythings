@@ -29,7 +29,7 @@
 
 3. Run workspace verification tests:
    ```bash
-   cargo test --workspace --exclude cue-desktop
+   cargo test --workspace
    ```
 
 ---
@@ -91,8 +91,8 @@ Merge the `computer-use-everythings` entry into the user's MCP client:
 - **Claude Desktop (macOS)**: `~/Library/Application Support/Claude/claude_desktop_config.json`
 - **Claude Desktop (Windows)**: `%APPDATA%\Claude\claude_desktop_config.json`
 - **Cursor**: `~/.cursor/mcp.json`
-- **Antigravity**: `~/.gemini/antigravity/mcp_config.json`
-- **Streamable HTTP mode (optional)**: run `./target/release/cue-mcp --transport http --bind 127.0.0.1:8787` and connect any MCP HTTP client to `http://127.0.0.1:8787/mcp`.
+- **Antigravity**: `~/.gemini/config/mcp_config.json` (legacy installs may use `~/.gemini/antigravity/mcp_config.json`)
+- **Streamable HTTP mode (optional)**: run `CUE_HTTP_TOKEN=your-secret ./target/release/cue-mcp --transport http --bind 127.0.0.1:8787` and connect with `Authorization: Bearer your-secret` to `http://127.0.0.1:8787/mcp` (if `CUE_HTTP_TOKEN` is omitted, an ephemeral Bearer token is generated and printed to `stderr`; pass `--no-auth` only for local loopback dev).
 
 Example entry:
 ```json

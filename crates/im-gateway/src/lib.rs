@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use anyhow::anyhow;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -103,10 +106,16 @@ pub struct FeishuGateway {
 
 impl FeishuGateway {
     pub fn new(config: FeishuConfig) -> Self {
-        Self {
-            config,
-            http: reqwest::Client::new(),
-        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { config, http }
+    }
+
+    fn sanitize_code_block(s: &str) -> String {
+        s.replace("```", "'''")
     }
 
     /// Builds a Feishu Interactive Card JSON payload for approving/rejecting a high-risk action.
@@ -116,6 +125,8 @@ impl FeishuGateway {
             RiskLevel::High => "orange",
             RiskLevel::Medium => "yellow",
         };
+        let safe_summary = Self::sanitize_code_block(&req.action_summary);
+        let safe_detail = Self::sanitize_code_block(&req.detail);
         json!({
             "msg_type": "interactive",
             "card": {
@@ -132,7 +143,7 @@ impl FeishuGateway {
                         "tag": "markdown",
                         "content": format!(
                             "**Request ID:** `{}`\n**Action:** {}\n**Detail:**\n```\n{}\n```",
-                            req.request_id, req.action_summary, req.detail
+                            req.request_id, safe_summary, safe_detail
                         )
                     },
                     {
@@ -167,12 +178,28 @@ impl ImGateway for FeishuGateway {
     async fn request_approval(&self, req: &ApprovalRequest) -> anyhow::Result<ApprovalDecision> {
         let payload = Self::build_approval_card_payload(req);
         if let Some(webhook) = &self.config.webhook_url {
-            let _ = self.http.post(webhook).json(&payload).send().await;
+            let resp = self
+                .http
+                .post(webhook)
+                .json(&payload)
+                .send()
+                .await?
+                .error_for_status()?;
+            let body: Value = resp.json().await.unwrap_or_default();
+            if let Some(code) = body.get("code").and_then(Value::as_i64) {
+                if code != 0 {
+                    return Err(anyhow!(
+                        "Feishu webhook returned error code {code}: {}",
+                        body.get("msg").and_then(Value::as_str).unwrap_or("unknown")
+                    ));
+                }
+            }
         }
-        // Optional webhook notification dispatched; extend this trait to wire custom callback approvals.
+        // Fail-closed: webhook delivery notifies operators; interactive callback approval
+        // requires an external WebSocket listener implementing ImGateway.
         Ok(ApprovalDecision::Rejected {
             reason: format!(
-                "Feishu approval card `{}` dispatched (app_id={}); awaiting interactive WebSocket callback.",
+                "Feishu approval card `{}` dispatched (app_id={}); fail-closed until callback approval is implemented.",
                 req.request_id, self.config.app_id
             ),
         })
@@ -184,7 +211,25 @@ impl ImGateway for FeishuGateway {
                 "msg_type": "text",
                 "content": { "text": format!("[{title}]\n{body}") }
             });
-            self.http.post(webhook).json(&payload).send().await?;
+            let resp = self
+                .http
+                .post(webhook)
+                .json(&payload)
+                .send()
+                .await?
+                .error_for_status()?;
+            let parsed: Value = resp.json().await.unwrap_or_default();
+            if let Some(code) = parsed.get("code").and_then(Value::as_i64) {
+                if code != 0 {
+                    return Err(anyhow!(
+                        "Feishu notification error code {code}: {}",
+                        parsed
+                            .get("msg")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                    ));
+                }
+            }
         }
         Ok(())
     }

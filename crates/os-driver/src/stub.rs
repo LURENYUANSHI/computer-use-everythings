@@ -18,15 +18,12 @@ impl OsDriver for StubDriver {
     async fn launch_app(
         &self,
         app: &str,
-        cdp_port: Option<u16>,
-        extra_args: &[String],
+        _cdp_port: Option<u16>,
+        _extra_args: &[String],
     ) -> Result<LaunchResult, OsDriverError> {
-        Ok(LaunchResult {
-            app: app.to_string(),
-            pid: None,
-            cdp_port,
-            command_used: format!("{app} {}", extra_args.join(" ")),
-        })
+        Err(OsDriverError::Unsupported(format!(
+            "launch_app(`{app}`) requires macOS or Windows; use exec_command on Linux"
+        )))
     }
 
     async fn focus_window(&self, app_or_title: &str) -> Result<String, OsDriverError> {
@@ -44,18 +41,14 @@ impl OsDriver for StubDriver {
     async fn observe_screen(
         &self,
         mode: ObserveMode,
-        target_app: Option<&str>,
+        _target_app: Option<&str>,
         _query: Option<&str>,
         _max_depth: usize,
     ) -> Result<ScreenObservation, OsDriverError> {
-        Ok(ScreenObservation {
-            mode,
-            target_app: target_app.map(ToString::to_string),
-            tree: None,
-            screen_width: 1920,
-            screen_height: 1080,
-            note: "Headless/non-macOS/non-Windows stub; L1 shell & CDP orchestration remain fully functional.".into(),
-        })
+        Err(OsDriverError::Unsupported(format!(
+            "observe_screen({mode:?}) requires macOS (AXUIElement) or Windows (UIAutomation); L1 shell, CDP, and offline Excel remain active on {}",
+            std::env::consts::OS
+        )))
     }
 
     async fn gui_action(&self, req: &GuiActionRequest) -> Result<GuiActionResult, OsDriverError> {

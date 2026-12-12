@@ -87,7 +87,35 @@ pub fn create_os_driver() -> Arc<dyn OsDriver> {
     }
 }
 
-/// Shared L1 shell execution with timeout and `CancellationToken` support.
+const MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(p) = pid {
+        if p > 1 {
+            // SIGKILL = 9; negative pid targets the entire process group created via process_group(0)
+            unsafe {
+                let _ = kill(-(p as i32), 9);
+            }
+        }
+    }
+}
+
+fn truncate_output_utf8(bytes: &[u8], max_bytes: usize) -> String {
+    if bytes.len() <= max_bytes {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let truncated = String::from_utf8_lossy(&bytes[..max_bytes]);
+    let omitted = bytes.len() - max_bytes;
+    format!("{truncated}\n...[truncated {omitted} bytes; cap={max_bytes} bytes]")
+}
+
+/// Shared L1 shell execution with process-group cleanup, output cap, timeout, and `CancellationToken` support.
 pub async fn exec_shell_command(
     command: &str,
     cwd: Option<&str>,
@@ -96,6 +124,11 @@ pub async fn exec_shell_command(
 ) -> Result<CommandResult, OsDriverError> {
     if cancel.is_cancelled() {
         return Err(OsDriverError::Cancelled);
+    }
+    if command.trim().is_empty() {
+        return Err(OsDriverError::CommandFailed(
+            "command must not be empty".into(),
+        ));
     }
 
     let start = Instant::now();
@@ -111,6 +144,8 @@ pub async fn exec_shell_command(
     let mut cmd = {
         let mut c = Command::new("sh");
         c.args(["-c", command]);
+        #[cfg(unix)]
+        c.process_group(0);
         c
     };
 
@@ -125,10 +160,15 @@ pub async fn exec_shell_command(
         .spawn()
         .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?;
 
+    #[cfg(unix)]
+    let child_pid = child.id();
+
     let wait_fut = child.wait_with_output();
 
     tokio::select! {
         _ = cancel.cancelled() => {
+            #[cfg(unix)]
+            kill_process_group(child_pid);
             Err(OsDriverError::Cancelled)
         }
         res = timeout(Duration::from_millis(timeout_ms), wait_fut) => {
@@ -136,14 +176,18 @@ pub async fn exec_shell_command(
                 Ok(Ok(output)) => {
                     Ok(CommandResult {
                         exit_code: output.status.code().unwrap_or(-1),
-                        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                        stdout: truncate_output_utf8(&output.stdout, MAX_SHELL_OUTPUT_BYTES),
+                        stderr: truncate_output_utf8(&output.stderr, MAX_SHELL_OUTPUT_BYTES),
                         duration_ms: start.elapsed().as_millis() as u64,
                         timed_out: false,
                     })
                 }
                 Ok(Err(e)) => Err(OsDriverError::CommandFailed(e.to_string())),
-                Err(_) => Err(OsDriverError::Timeout(timeout_ms)),
+                Err(_) => {
+                    #[cfg(unix)]
+                    kill_process_group(child_pid);
+                    Err(OsDriverError::Timeout(timeout_ms))
+                }
             }
         }
     }
@@ -176,5 +220,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OsDriverError::Cancelled));
+
+        // Blank command rejected
+        let blank_err = exec_shell_command("   ", None, 5000, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(blank_err, OsDriverError::CommandFailed(_)));
+
+        // Output truncation bounds huge stdout
+        let huge = vec![b'A'; MAX_SHELL_OUTPUT_BYTES + 1024];
+        let truncated = truncate_output_utf8(&huge, MAX_SHELL_OUTPUT_BYTES);
+        assert!(truncated.contains("[truncated 1024 bytes"));
     }
 }

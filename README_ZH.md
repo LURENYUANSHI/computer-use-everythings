@@ -30,12 +30,39 @@
   - **L1 协议与进程接口层（100% 静默、跨平台）**：Electron 类 AI 桌面端走 **CDP** 直接注入文本/读取 DOM；命令行走 Shell；Excel 走离线读写或进程接口（COM / JXA）。
   - **L2 系统无障碍树层（后台控件级）**：Windows `UIA` (`InvokePattern`) / `PostMessage`；macOS `AXUIElement` (`AXPress`)。
   - **L3 视觉与真键鼠兜底层**：仅针对自绘 UI 或冷门软件，优先 `element_id`，支持 `0~1000` 归一化坐标（屏蔽 HiDPI 缩放），并通过全局串行锁确保安全。
-- **原生安全与轻量移动端联动**：
-  - **全局紧急刹车（Kill Switch）**：基于 Tokio `CancellationToken`，一键瞬间中断所有排队和执行中的动作。
-  - **高危操作拦截中间件**：命中破坏性命令或敏感操作时挂起协程，可接入 **飞书（WebSocket 长连接）/ Telegram / WhatsApp** 交互卡片在手机端审批放行。
+- **原生安全与多层防护**：
+  - **全局紧急刹车（Kill Switch）**：基于 Tokio `CancellationToken`，覆盖全部 12 个 Tool，一键中断所有任务；默认禁止 LLM 在 MCP 内自行解除，需通过 Desktop UI 或鉴权 `/admin/kill-switch` 外部复位。
+  - **词法级 `SafetyGuard` 拦截器**：解析 Shell 引号、管道与命令替换，精准拦截 `rm -rf` / `find -delete` / 管道进 Shell / 提权与凭证读取，同时避免误杀 `echo 'rm -rf /'`、`grep 'sudo'` 等正常开发命令；内置可扩展 `ImGateway` Trait（默认 fail-closed，附带飞书/Telegram 卡片构造器）。
+  - **加固版 Streamable HTTP**：强制 `Host` / `Origin` 校验、默认启用 Bearer Token 鉴权并默认仅允许回环地址绑定。
 - **极低上手门槛**：
   - **AI-First 安装**：把 [`install.md`](install.md) 直接丢给你的 AI，自动完成编译、带调试端口拉起应用与写入 MCP 配置。
   - **Tauri 桌面向导 + 托盘**：三步向导（权限检测 -> 自动扫描并带调试端口拉起目标应用 -> 一键写入 MCP 配置）+ 实时任务监控与紧急刹车按钮。
+
+---
+
+## 架构概览
+
+```mermaid
+flowchart TB
+    Leader["Leader Agent / MCP 客户端<br/>(Codex / Claude / Antigravity / Cursor)"]
+    Leader -->|"MCP (stdio / Streamable HTTP)"| Server["cue-mcp (crates/mcp-server)"]
+
+    subgraph Core["MCP Server 核心"]
+        Guard["SafetyGuard 词法风控 & 全局 Kill Switch<br/>(CancellationToken + Bearer/Origin 防护)"]
+        Locks["三层并发锁管理器<br/>(无锁 | 应用/目标级 DashMap | 全局互斥锁)"]
+    end
+
+    Server --> Guard --> Locks
+
+    Locks -->|"Tier 1: 无锁并发"| L1["L1: CDP Sub-agent 编排器<br/>(crates/cdp-agent) + Shell / 离线 Excel"]
+    Locks -->|"Tier 2: 应用级串行"| L2["L2: 原生无障碍驱动<br/>(crates/os-driver)<br/>macOS AXUIElement / Windows UIA"]
+    Locks -->|"Tier 3: 全局串行"| L3["L3: 光标归位键鼠兜底<br/>(0~1000 归一化坐标)"]
+
+    Guard -.->|"可扩展审批接口 (fail-closed)"| IM["IM Gateway Trait<br/>(crates/im-gateway: 飞书 / Telegram)"]
+    UI["Tauri 3 步引导向导 & 急停<br/>(crates/desktop-ui)"] -.-> Server
+```
+
+详见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
 
@@ -93,15 +120,15 @@ open -a "Claude" --args --remote-debugging-port=9223
 | `preflight_permissions` | 核心 | 无锁完全并发 | **开局必调！** 启动时一次性检测并主动弹出系统无障碍/录屏权限授权引导，防止控制到一半被系统弹窗打断。 |
 | `exec_command` | L1 | 无锁完全并发 | 执行宿主机命令行，内置超时控制、取消令牌与高危命令拦截。 |
 | `list_cdp_targets` | L1 | 无锁完全并发 | 自动扫描本地端口，发现开启 CDP 调试接口的 AI 桌面应用与窗口。 |
-| `cdp_observe` | L1 | 无锁完全并发 | 后台静默扫描任意开启 CDP 的 Electron/Chromium 应用可见 DOM 交互元素（零抢焦点）。 |
-| `cdp_action` | L1 | 应用级串行 | 通过 CDP 事件后台静默点击、双击、右键、输入或滚动任意 Electron 桌面应用，不动真鼠标与剪贴板。 |
-| `dispatch_task` | L1 | 应用级串行 | 后台静默向目标 AI 桌面端注入 Prompt（不占剪贴板、不抢焦点）并立即返回 `task_id`。 |
-| `wait_tasks` | L1 | 无锁完全并发 | 并发监听多个 `task_id` 的“生成中 -> 稳定确认 -> 生成完毕”状态机，回收完整 Markdown 回复。 |
-| `window_control` | L1/L2 | 应用级串行 | 列举窗口、拉起应用（支持自动附带 `--remote-debugging-port`）、聚焦或关闭窗口。 |
-| `observe_screen` | L2/L3 | 应用/全局 | 观测界面状态，默认返回精简无障碍树 JSON（`tree`，省 Token），支持 `vision` / `hybrid`。 |
-| `gui_action` | L2/L3 | 全局串行 | 统一键鼠与控件操作，优先按 `element_id` 触发，兜底使用 `0~1000` 归一化坐标。 |
-| `excel_control` | L1/L2 | 无锁 / 文件级 / 应用级 | 离线读写 `.xlsx`/`.xls`/`.ods`（`calamine` + `umya-spreadsheet` 支持公式），并支持实时操控运行中的 Microsoft Excel（macOS AppleScript / Windows COM）。 |
-| `kill_switch` | 核心 | 即时生效 | 查询、触发或重置全局紧急刹车（`CancellationToken`），瞬间终止全部运行任务。 |
+| `cdp_observe` | L1 | 目标级串行 | 后台静默扫描任意开启 CDP 的 Electron/Chromium 应用可见 DOM（含开放 Shadow DOM），零抢焦点。 |
+| `cdp_action` | L1 | 目标级串行 | 通过 CDP 事件后台静默点击、双击、右键、悬停、输入、按键、滚动或打开 `new_tab`，不动真鼠标与剪贴板。 |
+| `dispatch_task` | L1 | 目标级串行 | 后台静默向目标 AI 桌面端注入 Prompt（不占剪贴板、不抢焦点）并立即返回 `task_id`。 |
+| `wait_tasks` | L1 | 无锁并发 | 并发监听多个 `task_id` 的“生成中 -> 稳定确认 -> 生成完毕”状态机，回收完整 Markdown 回复。 |
+| `window_control` | L1/L2 | 应用级 / 全局 | 列举窗口、拉起应用（支持附带 `--remote-debugging-port`）、聚焦（Tier-2+3）或优雅关闭窗口。 |
+| `observe_screen` | L2/L3 | 应用级串行 | 观测界面状态，默认返回紧凑无障碍树文本（`tree`，省 50%–85% Token），支持 `compact=false` 全量 JSON。 |
+| `gui_action` | L2/L3 | 应用 + 全局串行 | 统一键鼠与控件操作，优先按 `element_id` 触发，支持 `0~1000` 归一化坐标、组合键（`cmd+c`/`ctrl+a`）与光标归位兜底。 |
+| `excel_control` | L1/L2 | 文件级 / 应用级 | 离线读写 `.xlsx`/`.xls`/`.ods`（规范路径加锁 + 原子写入 + 公式支持），并支持实时操控 Microsoft Excel（macOS AppleScript / Windows COM）。 |
+| `kill_switch` | 核心 | 即时生效 | 查询或触发全局紧急刹车（`CancellationToken`）；复位需外部操作（Desktop UI 或鉴权 `/admin/kill-switch`）。 |
 
 ---
 

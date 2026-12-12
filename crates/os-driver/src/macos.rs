@@ -51,6 +51,11 @@ const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct CGPoint {
@@ -75,6 +80,8 @@ extern "C" {
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
@@ -153,7 +160,9 @@ extern "C" {
         units: u32,
         wheel_count: u32,
         wheel1: i32,
+        ...
     ) -> CGEventRef;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
 }
@@ -224,9 +233,12 @@ unsafe fn cf_dict_string(dict: CFDictionaryRef, key: &str) -> Option<String> {
 }
 
 unsafe fn cf_dict_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
+    if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+        return None;
+    }
     let k = cf_str(key);
     let v = CFDictionaryGetValue(dict, k.as_ptr());
-    if v.is_null() {
+    if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
         return None;
     }
     let mut out: i32 = 0;
@@ -242,9 +254,12 @@ unsafe fn cf_dict_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
 }
 
 unsafe fn cf_dict_f64(dict: CFDictionaryRef, key: &str) -> Option<f64> {
+    if dict.is_null() || CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+        return None;
+    }
     let k = cf_str(key);
     let v = CFDictionaryGetValue(dict, k.as_ptr());
-    if v.is_null() {
+    if v.is_null() || CFGetTypeID(v) != CFNumberGetTypeID() {
         return None;
     }
     let mut out: f64 = 0.0;
@@ -327,20 +342,20 @@ unsafe fn ax_children_attr(
     Some(out)
 }
 
-unsafe fn ax_children(el: AXUIElementRef) -> Vec<CfOwned> {
+unsafe fn ax_children(el: AXUIElementRef, max_items: isize) -> Vec<CfOwned> {
     // On massive AppKit tables/outlines (e.g. Apple Mail's 4,476-row inbox or Finder lists),
     // prefer AXVisibleRows / AXVisibleChildren so macOS doesn't serialize thousands of offscreen rows.
     if let Some(role) = ax_attr_string(el, "AXRole") {
         if matches!(role.as_str(), "AXTable" | "AXOutline" | "AXList") {
-            if let Some(rows) = ax_children_attr(el, "AXVisibleRows", 80) {
+            if let Some(rows) = ax_children_attr(el, "AXVisibleRows", max_items) {
                 return rows;
             }
-            if let Some(vis) = ax_children_attr(el, "AXVisibleChildren", 80) {
+            if let Some(vis) = ax_children_attr(el, "AXVisibleChildren", max_items) {
                 return vis;
             }
         }
     }
-    ax_children_attr(el, "AXChildren", 80).unwrap_or_default()
+    ax_children_attr(el, "AXChildren", max_items).unwrap_or_default()
 }
 
 unsafe fn ax_label(el: AXUIElementRef) -> String {
@@ -405,16 +420,17 @@ fn list_windows_native() -> Vec<WindowInfo> {
 
             let bounds_key = cf_str("kCGWindowBounds");
             let bounds_dict = CFDictionaryGetValue(dict, bounds_key.as_ptr());
-            let bounds = if !bounds_dict.is_null() {
-                Some(Rect {
-                    x: cf_dict_f64(bounds_dict, "X").unwrap_or(0.0).round() as i32,
-                    y: cf_dict_f64(bounds_dict, "Y").unwrap_or(0.0).round() as i32,
-                    width: cf_dict_f64(bounds_dict, "Width").unwrap_or(0.0).round() as i32,
-                    height: cf_dict_f64(bounds_dict, "Height").unwrap_or(0.0).round() as i32,
-                })
-            } else {
-                None
-            };
+            let bounds =
+                if !bounds_dict.is_null() && CFGetTypeID(bounds_dict) == CFDictionaryGetTypeID() {
+                    Some(Rect {
+                        x: cf_dict_f64(bounds_dict, "X").unwrap_or(0.0).round() as i32,
+                        y: cf_dict_f64(bounds_dict, "Y").unwrap_or(0.0).round() as i32,
+                        width: cf_dict_f64(bounds_dict, "Width").unwrap_or(0.0).round() as i32,
+                        height: cf_dict_f64(bounds_dict, "Height").unwrap_or(0.0).round() as i32,
+                    })
+                } else {
+                    None
+                };
 
             out.push(WindowInfo {
                 id: format!("{}:{win_num}", pid.unwrap_or(0)),
@@ -432,7 +448,16 @@ fn list_windows_native() -> Vec<WindowInfo> {
 fn find_app_pid(target_app: Option<&str>) -> Option<(i32, String)> {
     let windows = list_windows_native();
     if let Some(needle) = target_app {
-        let q = needle.to_lowercase();
+        let q = needle.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        // Prefer exact app_name match first, then substring match on app_name/title
+        if let Some(w) = windows.iter().find(|w| w.app_name.to_lowercase() == q) {
+            if let Some(pid) = w.pid {
+                return Some((pid as i32, w.app_name.clone()));
+            }
+        }
         if let Some(w) = windows
             .iter()
             .find(|w| w.app_name.to_lowercase().contains(&q) || w.title.to_lowercase().contains(&q))
@@ -441,14 +466,29 @@ fn find_app_pid(target_app: Option<&str>) -> Option<(i32, String)> {
                 return Some((pid as i32, w.app_name.clone()));
             }
         }
-        // Fallback: check running processes via `pgrep -fi` (for minimized/background windows)
-        if let Ok(out) = std::process::Command::new("pgrep")
-            .args(["-i", needle])
+        // Fallback: safe literal process-name scan via `ps -axo pid=,comm=` (no regex/flag injection)
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-axo", "pid=,comm="])
             .output()
         {
-            if let Some(first_line) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                if let Ok(pid) = first_line.trim().parse::<i32>() {
-                    return Some((pid, needle.to_string()));
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let Some(pid_str) = parts.next() else {
+                    continue;
+                };
+                let Some(comm) = parts.next().map(str::trim) else {
+                    continue;
+                };
+                let base = std::path::Path::new(comm)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(comm);
+                if base.to_lowercase() == q {
+                    if let Ok(pid) = pid_str.parse::<i32>() {
+                        return Some((pid, base.to_string()));
+                    }
                 }
             }
         }
@@ -494,7 +534,7 @@ unsafe fn find_first_web_area(
     depth: usize,
     budget: &mut usize,
 ) -> Option<CfOwned> {
-    if depth > 8 || *budget == 0 {
+    if depth > 12 || *budget == 0 {
         return None;
     }
     *budget -= 1;
@@ -504,14 +544,15 @@ unsafe fn find_first_web_area(
         CFRetain(el);
         return Some(CfOwned(el));
     }
-    // Never descend into giant tables/lists/toolbars when probing for an AXWebArea
+    // Never descend into giant tables/lists/toolbars when probing for an AXWebArea,
+    // but DO allow AXTabGroup because tabbed browsers/Electron apps nest AXWebArea inside it.
     if matches!(
         role.as_str(),
-        "AXTable" | "AXOutline" | "AXList" | "AXToolbar" | "AXMenuBar" | "AXTabGroup"
+        "AXTable" | "AXOutline" | "AXList" | "AXToolbar" | "AXMenuBar"
     ) {
         return None;
     }
-    for child in ax_children(el).into_iter().take(16) {
+    for child in ax_children(el, 24).into_iter().take(24) {
         if *budget == 0 {
             break;
         }
@@ -592,7 +633,7 @@ unsafe fn walk_ax_elements(el: AXUIElementRef, depth: usize, ctx: &mut WalkCtx<'
         }
     }
 
-    for child in ax_children(el).into_iter().take(80) {
+    for child in ax_children(el, 80).into_iter().take(80) {
         if ctx.nodes.len() >= ctx.max_nodes || ctx.visit_budget == 0 {
             break;
         }
@@ -633,7 +674,7 @@ unsafe fn find_live_ax_element(
         }
     }
 
-    for child in ax_children(el) {
+    for child in ax_children(el, 200) {
         if let Some(found) = find_live_ax_element(
             child.as_ptr(),
             depth + 1,
@@ -657,7 +698,7 @@ unsafe fn perform_ax_action_with_parent_fallback(el: AXUIElementRef, action_name
         let role = ax_attr_string(el, "AXRole").unwrap_or_default();
         if matches!(role.as_str(), "AXHeading" | "AXStaticText" | "AXImage") {
             // 1. Check direct child AXLink / AXButton
-            for child in ax_children(el) {
+            for child in ax_children(el, 40) {
                 let cr = ax_attr_string(child.as_ptr(), "AXRole").unwrap_or_default();
                 if matches!(cr.as_str(), "AXLink" | "AXButton")
                     && AXUIElementPerformAction(child.as_ptr(), action_cf.as_ptr())
@@ -773,17 +814,31 @@ fn post_mouse_click(x: f64, y: f64, right: bool, double: bool) {
 
 fn post_unicode_text(text: &str) {
     unsafe {
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        for ch in utf16 {
+        let mut buf = [0u16; 2];
+        for ch in text.chars() {
+            // Map newline/tab to real virtual keys so editors/inputs respond properly
+            match ch {
+                '\n' | '\r' => {
+                    let _ = post_key_code("return");
+                    continue;
+                }
+                '\t' => {
+                    let _ = post_key_code("tab");
+                    continue;
+                }
+                _ => {}
+            }
+            // Send complete UTF-16 code-unit sequence (preserving non-BMP Emoji surrogate pairs)
+            let encoded = ch.encode_utf16(&mut buf);
             let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
             let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
             if !down.is_null() {
-                CGEventKeyboardSetUnicodeString(down, 1, &ch);
+                CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr());
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
                 CFRelease(down as CFTypeRef);
             }
             if !up.is_null() {
-                CGEventKeyboardSetUnicodeString(up, 1, &ch);
+                CGEventKeyboardSetUnicodeString(up, encoded.len(), encoded.as_ptr());
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(up as CFTypeRef);
             }
@@ -792,31 +847,131 @@ fn post_unicode_text(text: &str) {
     }
 }
 
-fn post_key_code(key: &str) -> bool {
-    let code: Option<u16> = match key.to_lowercase().as_str() {
+fn macos_virtual_key(token: &str) -> Option<u16> {
+    match token {
+        "a" => Some(0),
+        "s" => Some(1),
+        "d" => Some(2),
+        "f" => Some(3),
+        "h" => Some(4),
+        "g" => Some(5),
+        "z" => Some(6),
+        "x" => Some(7),
+        "c" => Some(8),
+        "v" => Some(9),
+        "b" => Some(11),
+        "q" => Some(12),
+        "w" => Some(13),
+        "e" => Some(14),
+        "r" => Some(15),
+        "y" => Some(16),
+        "t" => Some(17),
+        "1" => Some(18),
+        "2" => Some(19),
+        "3" => Some(20),
+        "4" => Some(21),
+        "6" => Some(22),
+        "5" => Some(23),
+        "=" | "equal" => Some(24),
+        "9" => Some(25),
+        "7" => Some(26),
+        "-" | "minus" => Some(27),
+        "8" => Some(28),
+        "0" => Some(29),
+        "]" => Some(30),
+        "o" => Some(31),
+        "u" => Some(32),
+        "[" => Some(33),
+        "i" => Some(34),
+        "p" => Some(35),
         "return" | "enter" => Some(36),
+        "l" => Some(37),
+        "j" => Some(38),
+        "'" => Some(39),
+        "k" => Some(40),
+        ";" => Some(41),
+        "\\" => Some(42),
+        "," => Some(43),
+        "/" => Some(44),
+        "n" => Some(45),
+        "m" => Some(46),
+        "." => Some(47),
         "tab" => Some(48),
         "space" => Some(49),
+        "`" => Some(50),
         "delete" | "backspace" => Some(51),
         "escape" | "esc" => Some(53),
+        "f1" => Some(122),
+        "f2" => Some(120),
+        "f3" => Some(99),
+        "f4" => Some(118),
+        "f5" => Some(96),
+        "f6" => Some(97),
+        "f7" => Some(98),
+        "f8" => Some(100),
+        "f9" => Some(101),
+        "f10" => Some(109),
+        "f11" => Some(103),
+        "f12" => Some(111),
+        "home" => Some(115),
+        "pageup" => Some(116),
+        "forwarddelete" => Some(117),
+        "end" => Some(119),
+        "pagedown" => Some(121),
         "left" | "arrowleft" => Some(123),
         "right" | "arrowright" => Some(124),
         "down" | "arrowdown" => Some(125),
         "up" | "arrowup" => Some(126),
         _ => None,
-    };
-    let Some(vk) = code else {
+    }
+}
+
+fn post_key_code(key: &str) -> bool {
+    let parts: Vec<String> = key
+        .split('+')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+
+    let mut flags: u64 = 0;
+    let mut main_vk: Option<u16> = None;
+
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
+        if !is_last {
+            match part.as_str() {
+                "cmd" | "command" | "meta" | "super" => flags |= K_CG_EVENT_FLAG_MASK_COMMAND,
+                "shift" => flags |= K_CG_EVENT_FLAG_MASK_SHIFT,
+                "ctrl" | "control" => flags |= K_CG_EVENT_FLAG_MASK_CONTROL,
+                "alt" | "opt" | "option" => flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE,
+                _ => return false,
+            }
+        } else {
+            main_vk = macos_virtual_key(part);
+        }
+    }
+
+    let Some(vk) = main_vk else {
         return false;
     };
     unsafe {
         let down = CGEventCreateKeyboardEvent(ptr::null(), vk, true);
         let up = CGEventCreateKeyboardEvent(ptr::null(), vk, false);
         if !down.is_null() {
+            if flags != 0 {
+                CGEventSetFlags(down, flags);
+            }
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down as CFTypeRef);
         }
         std::thread::sleep(Duration::from_millis(20));
         if !up.is_null() {
+            if flags != 0 {
+                CGEventSetFlags(up, flags);
+            }
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(up as CFTypeRef);
         }
@@ -902,8 +1057,33 @@ impl OsDriver for MacOsDriver {
         cdp_port: Option<u16>,
         extra_args: &[String],
     ) -> Result<LaunchResult, OsDriverError> {
+        let app_trimmed = app.trim();
+        if app_trimmed.is_empty() {
+            return Err(OsDriverError::CommandFailed(
+                "app name must not be empty".into(),
+            ));
+        }
+        if let Some(port) = cdp_port {
+            if port == 0 {
+                return Err(OsDriverError::CommandFailed(
+                    "cdp_port must be in 1..=65535".into(),
+                ));
+            }
+        }
+        for arg in extra_args {
+            let low = arg.to_ascii_lowercase();
+            if low.contains("--gpu-launcher")
+                || low.contains("--utility-cmd-prefix")
+                || low.contains("--renderer-cmd-prefix")
+            {
+                return Err(OsDriverError::CommandFailed(format!(
+                    "disallowed launcher argument `{arg}`"
+                )));
+            }
+        }
+
         let mut cmd = Command::new("open");
-        cmd.args(["-g", "-a", app]);
+        cmd.args(["-g", "-a", app_trimmed]);
 
         let mut forwarded_args: Vec<String> = Vec::new();
         if let Some(port) = cdp_port {
@@ -917,9 +1097,12 @@ impl OsDriver for MacOsDriver {
         }
 
         let cmd_desc = if forwarded_args.is_empty() {
-            format!("open -g -a \"{app}\"")
+            format!("open -g -a \"{app_trimmed}\"")
         } else {
-            format!("open -g -a \"{app}\" --args {}", forwarded_args.join(" "))
+            format!(
+                "open -g -a \"{app_trimmed}\" --args {}",
+                forwarded_args.join(" ")
+            )
         };
 
         let output = cmd
@@ -933,17 +1116,30 @@ impl OsDriver for MacOsDriver {
             ));
         }
 
+        let app_for_pid = app_trimmed.to_string();
+        let pid = tokio::task::spawn_blocking(move || find_app_pid(Some(&app_for_pid)))
+            .await
+            .ok()
+            .flatten()
+            .map(|(p, _)| p as u32);
+
         Ok(LaunchResult {
-            app: app.to_string(),
-            pid: find_app_pid(Some(app)).map(|(p, _)| p as u32),
+            app: app_trimmed.to_string(),
+            pid,
             cdp_port,
             command_used: cmd_desc,
         })
     }
 
     async fn focus_window(&self, app_or_title: &str) -> Result<String, OsDriverError> {
+        let trimmed = app_or_title.trim();
+        if trimmed.is_empty() {
+            return Err(OsDriverError::CommandFailed(
+                "app_or_title must not be empty".into(),
+            ));
+        }
         let output = Command::new("open")
-            .args(["-a", app_or_title])
+            .args(["-a", trimmed])
             .output()
             .await
             .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?;
@@ -953,19 +1149,70 @@ impl OsDriver for MacOsDriver {
                 String::from_utf8_lossy(&output.stderr).trim().to_string(),
             ));
         }
-        Ok(format!("Activated `{app_or_title}`"))
+        Ok(format!("Activated `{trimmed}`"))
     }
 
     async fn close_window(&self, app_or_title: &str) -> Result<String, OsDriverError> {
-        let Some((pid, name)) = find_app_pid(Some(app_or_title)) else {
+        let trimmed = app_or_title.trim();
+        if trimmed.is_empty() {
+            return Err(OsDriverError::CommandFailed(
+                "app_or_title must not be empty".into(),
+            ));
+        }
+        let needle = trimmed.to_string();
+        let found = tokio::task::spawn_blocking(move || find_app_pid(Some(&needle)))
+            .await
+            .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?;
+
+        let Some((pid, name)) = found else {
             return Err(OsDriverError::CommandFailed(format!(
-                "application `{app_or_title}` not found"
+                "application `{trimmed}` not found"
             )));
         };
-        let _ = Command::new("kill")
+
+        // First try graceful window-level close via AXCloseButton (does not terminate unrelated windows)
+        let closed_gracefully = tokio::task::spawn_blocking(move || unsafe {
+            let Some(ax_app) = CfOwned::from_create(AXUIElementCreateApplication(pid)) else {
+                return false;
+            };
+            let Some(wins) = ax_copy_attr(ax_app.as_ptr(), "AXWindows") else {
+                return false;
+            };
+            if CFGetTypeID(wins.as_ptr()) != CFArrayGetTypeID()
+                || CFArrayGetCount(wins.as_ptr()) <= 0
+            {
+                return false;
+            }
+            let win = CFArrayGetValueAtIndex(wins.as_ptr(), 0);
+            if win.is_null() {
+                return false;
+            }
+            let Some(close_btn) = ax_copy_attr(win, "AXCloseButton") else {
+                return false;
+            };
+            let press = cf_str("AXPress");
+            AXUIElementPerformAction(close_btn.as_ptr(), press.as_ptr()) == K_AX_ERROR_SUCCESS
+        })
+        .await
+        .unwrap_or(false);
+
+        if closed_gracefully {
+            return Ok(format!(
+                "Closed front window of `{name}` (pid={pid}) via AXCloseButton"
+            ));
+        }
+
+        let out = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .output()
-            .await;
+            .await
+            .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?;
+        if !out.status.success() {
+            return Err(OsDriverError::CommandFailed(format!(
+                "failed to send SIGTERM to `{name}` (pid={pid}): {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
         Ok(format!("Sent SIGTERM to `{name}` (pid={pid})"))
     }
 
@@ -989,10 +1236,24 @@ impl OsDriver for MacOsDriver {
             });
         }
 
-        let Some((pid, resolved_name)) = find_app_pid(target_app) else {
+        let target_owned = target_app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if target_app.is_some() && target_owned.is_none() {
+            return Err(OsDriverError::CommandFailed(
+                "target_app must not be empty when provided".into(),
+            ));
+        }
+
+        let target_for_pid = target_owned.clone();
+        let found = tokio::task::spawn_blocking(move || find_app_pid(target_for_pid.as_deref()))
+            .await
+            .map_err(|e| OsDriverError::CommandFailed(e.to_string()))?;
+        let Some((pid, resolved_name)) = found else {
             return Err(OsDriverError::CommandFailed(format!(
                 "target application `{}` not running or has no visible window",
-                target_app.unwrap_or("frontmost")
+                target_owned.as_deref().unwrap_or("frontmost")
             )));
         };
 
@@ -1011,54 +1272,77 @@ impl OsDriver for MacOsDriver {
             let manual_ax = cf_str("AXManualAccessibility");
             let _ =
                 AXUIElementSetAttributeValue(ax_app.as_ptr(), manual_ax.as_ptr(), kCFBooleanTrue);
+            let enhanced_ui = cf_str("AXEnhancedUserInterface");
+            let _ =
+                AXUIElementSetAttributeValue(ax_app.as_ptr(), enhanced_ui.as_ptr(), kCFBooleanTrue);
 
-            let wins_arr = ax_copy_attr(ax_app.as_ptr(), "AXWindows");
-            let mut ctx = WalkCtx {
-                pid,
-                query: query_owned.as_deref(),
-                max_depth: depth_limit,
-                max_nodes: 90,
-                visit_budget: 750,
-                next_id: &next_id_arc,
-                nodes: Vec::new(),
-                cache: Vec::new(),
-                seen_pos: HashMap::new(),
-            };
+            let mut final_nodes = Vec::new();
+            let mut final_cache = Vec::new();
 
-            if let Some(arr) = wins_arr {
-                if CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() {
-                    let count = CFArrayGetCount(arr.as_ptr());
-                    let has_query = query_owned.as_deref().is_some_and(|q| !q.is_empty());
-                    for i in 0..count {
-                        let win = CFArrayGetValueAtIndex(arr.as_ptr(), i);
-                        if !win.is_null() {
-                            // Without a query filter, probe quickly (max 80 visits) for an AXWebArea
-                            // so Chrome/Electron page content appears before tabs/bookmarks.
-                            if !has_query {
-                                let mut probe_budget = 80usize;
-                                if let Some(web_area) =
-                                    find_first_web_area(win, 0, &mut probe_budget)
-                                {
-                                    walk_ax_elements(web_area.as_ptr(), 0, &mut ctx);
-                                    if ctx.nodes.len() >= 15 {
-                                        continue;
+            // Retry once after 120ms if cold-start Electron/Chromium hasn't hydrated its AX tree yet
+            for attempt in 0..2 {
+                let wins_arr = ax_copy_attr(ax_app.as_ptr(), "AXWindows");
+                let mut ctx = WalkCtx {
+                    pid,
+                    query: query_owned.as_deref(),
+                    max_depth: depth_limit,
+                    max_nodes: 90,
+                    visit_budget: 750,
+                    next_id: &next_id_arc,
+                    nodes: Vec::new(),
+                    cache: Vec::new(),
+                    seen_pos: HashMap::new(),
+                };
+
+                if let Some(arr) = wins_arr {
+                    if CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() {
+                        let count = CFArrayGetCount(arr.as_ptr());
+                        let has_query = query_owned.as_deref().is_some_and(|q| !q.is_empty());
+                        for i in 0..count {
+                            let win = CFArrayGetValueAtIndex(arr.as_ptr(), i);
+                            if !win.is_null() {
+                                if !has_query {
+                                    let mut probe_budget = 160usize;
+                                    if let Some(web_area) =
+                                        find_first_web_area(win, 0, &mut probe_budget)
+                                    {
+                                        walk_ax_elements(web_area.as_ptr(), 0, &mut ctx);
+                                        if ctx.nodes.len() >= 15 {
+                                            continue;
+                                        }
                                     }
                                 }
+                                walk_ax_elements(win, 0, &mut ctx);
                             }
-                            walk_ax_elements(win, 0, &mut ctx);
                         }
                     }
                 }
+
+                let node_count = ctx.nodes.len();
+                final_nodes = ctx.nodes;
+                final_cache = ctx.cache;
+                if node_count > 2 || attempt == 1 || query_owned.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
             }
 
             if let Ok(mut guard) = cache_arc.lock() {
                 // Only refresh cached elements belonging to THIS pid so parallel observe_screen
                 // calls on other apps never wipe each other's element IDs!
                 guard.retain(|_, v| v.pid != pid);
-                if guard.len() > 1500 {
-                    guard.clear();
+                // Evict excess entries deterministically if cache grows beyond 1500
+                if guard.len() + final_cache.len() > 1500 {
+                    let mut remove_keys: Vec<String> = guard
+                        .keys()
+                        .take((guard.len() + final_cache.len()).saturating_sub(1200))
+                        .cloned()
+                        .collect();
+                    for k in remove_keys.drain(..) {
+                        guard.remove(&k);
+                    }
                 }
-                for (id, item) in ctx.cache {
+                for (id, item) in final_cache {
                     guard.insert(id, item);
                 }
             }
@@ -1069,7 +1353,7 @@ impl OsDriver for MacOsDriver {
                 name: resolved_name,
                 value: None,
                 bounds: None,
-                children: ctx.nodes,
+                children: final_nodes,
             })
         })
         .await
@@ -1103,7 +1387,7 @@ impl OsDriver for MacOsDriver {
                         layer_used: "L3-macOS-CGEvent".into(),
                         detail: format!(
                             "Typed {} chars via CGEventKeyboardSetUnicodeString",
-                            text.len()
+                            text.chars().count()
                         ),
                     });
                 }
@@ -1230,7 +1514,7 @@ impl OsDriver for MacOsDriver {
                         GuiActionKind::DoubleClick => post_mouse_click(cx, cy, false, true),
                         GuiActionKind::RightClick => post_mouse_click(cx, cy, true, false),
                         GuiActionKind::Scroll => {
-                            let dy = req_clone.delta_y.unwrap_or(-700);
+                            let dy = req_clone.delta_y.unwrap_or(-700).clamp(-5000, 5000);
                             post_scroll(cx, cy, dy);
                         }
                         _ => {}
@@ -1264,7 +1548,10 @@ impl OsDriver for MacOsDriver {
                     GuiActionKind::Click => post_mouse_click(cx, cy, false, false),
                     GuiActionKind::DoubleClick => post_mouse_click(cx, cy, false, true),
                     GuiActionKind::RightClick => post_mouse_click(cx, cy, true, false),
-                    GuiActionKind::Scroll => post_scroll(cx, cy, -240),
+                    GuiActionKind::Scroll => {
+                        let dy = req_clone.delta_y.unwrap_or(-700).clamp(-5000, 5000);
+                        post_scroll(cx, cy, dy);
+                    }
                     _ => {}
                 }
                 Ok(GuiActionResult {

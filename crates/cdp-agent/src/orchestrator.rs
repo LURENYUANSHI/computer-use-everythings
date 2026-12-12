@@ -39,6 +39,8 @@ pub struct DispatchReceipt {
     pub state: TaskState,
 }
 
+const MAX_RETAINED_TASKS: usize = 256;
+
 /// Manages concurrent background CDP Sub-agent tasks across multiple AI desktop windows.
 #[derive(Clone, Default)]
 pub struct SubAgentOrchestrator {
@@ -50,6 +52,40 @@ pub struct SubAgentOrchestrator {
 impl SubAgentOrchestrator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the shared Tier-2 per-CDP-target mutex so `dispatch_task`, `cdp_observe`,
+    /// and `cdp_action` serialize cleanly on the same browser tab while staying parallel across tabs.
+    pub fn target_lock(&self, target_id: &str) -> Arc<Mutex<()>> {
+        let key = target_id.trim().to_ascii_lowercase();
+        let lock = self
+            .target_locks
+            .entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        if self.target_locks.len() > 256 {
+            self.target_locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        lock
+    }
+
+    /// Prunes oldest terminal tasks & notifiers to prevent unbounded memory growth.
+    fn prune_terminal_tasks(&self) {
+        if self.tasks.len() <= MAX_RETAINED_TASKS {
+            return;
+        }
+        let mut terminal: Vec<(String, chrono::DateTime<Utc>)> = self
+            .tasks
+            .iter()
+            .filter(|e| e.value().state.is_terminal())
+            .map(|e| (e.key().clone(), e.value().updated_at))
+            .collect();
+        terminal.sort_by_key(|(_, ts)| *ts);
+        let to_drop = self.tasks.len().saturating_sub(MAX_RETAINED_TASKS / 2);
+        for (tid, _) in terminal.into_iter().take(to_drop) {
+            self.tasks.remove(&tid);
+            self.notifiers.remove(&tid);
+        }
     }
 
     pub async fn discover(&self, custom_ports: Option<&[u16]>) -> Vec<CdpTargetInfo> {
@@ -81,6 +117,12 @@ impl SubAgentOrchestrator {
                 "cannot dispatch task while global kill switch is active"
             ));
         }
+        if req.prompt.trim().is_empty() {
+            return Err(anyhow!("prompt must not be empty"));
+        }
+        if req.target_id.trim().is_empty() {
+            return Err(anyhow!("target_id must not be empty"));
+        }
 
         let targets = self.discover(None).await;
         let target = resolve_target(&targets, &req.target_id).ok_or_else(|| {
@@ -90,14 +132,24 @@ impl SubAgentOrchestrator {
             )
         })?;
 
-        let profile = req
-            .profile_override
-            .as_deref()
-            .and_then(AppProfile::by_id)
-            .or_else(|| AppProfile::by_id(&target.profile_id))
-            .unwrap_or_else(AppProfile::generic);
+        let profile = if let Some(ref override_id) = req.profile_override {
+            let trimmed = override_id.trim();
+            if trimmed.is_empty() {
+                AppProfile::by_id(&target.profile_id).unwrap_or_else(AppProfile::generic)
+            } else {
+                AppProfile::by_id(trimmed).ok_or_else(|| {
+                    anyhow!(
+                        "unknown profile_override `{trimmed}`; valid profiles: antigravity, claude-desktop, cursor, chatgpt, generic-electron"
+                    )
+                })?
+            }
+        } else {
+            AppProfile::by_id(&target.profile_id).unwrap_or_else(AppProfile::generic)
+        };
 
-        let task_id = format!("task-{}", &Uuid::new_v4().to_string()[..8]);
+        self.prune_terminal_tasks();
+
+        let task_id = format!("task-{}", &Uuid::new_v4().to_string()[..12]);
         let now = Utc::now();
         let task = SubAgentTask {
             task_id: task_id.clone(),
@@ -116,19 +168,16 @@ impl SubAgentOrchestrator {
         self.tasks.insert(task_id.clone(), task);
         self.notifiers.insert(task_id.clone(), notify.clone());
 
-        let target_lock = self
-            .target_locks
-            .entry(target.target_id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
+        let target_lock = self.target_lock(&target.target_id);
 
         let receipt_target_id = target.target_id.clone();
         let receipt_profile_id = profile.id.clone();
 
         let tasks_map = self.tasks.clone();
+        let notifiers_map = self.notifiers.clone();
         let tid = task_id.clone();
         let prompt = req.prompt;
-        let timeout_ms = req.timeout_ms.max(5_000);
+        let timeout_ms = req.timeout_ms.clamp(5_000, 600_000);
 
         tokio::spawn(async move {
             let started = Instant::now();
@@ -138,22 +187,34 @@ impl SubAgentOrchestrator {
                 _ = cancel.cancelled() => {
                     update_task(&tasks_map, &tid, TaskState::Cancelled, None, Some("cancelled before lock".into()), started);
                     notify.notify_waiters();
+                    notifiers_map.remove(&tid);
                     return;
                 }
                 g = target_lock.lock() => g,
             };
 
-            let res = run_cdp_prompt(
-                &target,
-                &profile,
-                &prompt,
-                timeout_ms,
-                cancel.clone(),
-                |state| {
-                    update_task(&tasks_map, &tid, state, None, None, started);
-                },
+            let outer_limit = Duration::from_millis(timeout_ms.saturating_add(10_000));
+            let res = match timeout(
+                outer_limit,
+                run_cdp_prompt(
+                    &target,
+                    &profile,
+                    &prompt,
+                    timeout_ms,
+                    cancel.clone(),
+                    |state| {
+                        update_task(&tasks_map, &tid, state, None, None, started);
+                    },
+                ),
             )
-            .await;
+            .await
+            {
+                Ok(inner) => inner,
+                Err(_) => Err(anyhow!(
+                    "CDP task exceeded hard timeout ({}ms)",
+                    outer_limit.as_millis()
+                )),
+            };
 
             match res {
                 Ok(markdown) => {
@@ -183,6 +244,7 @@ impl SubAgentOrchestrator {
                 }
             }
             notify.notify_waiters();
+            notifiers_map.remove(&tid);
         });
 
         Ok(DispatchReceipt {
@@ -214,6 +276,15 @@ impl SubAgentOrchestrator {
     ) -> SubAgentTask {
         let wait_loop = async {
             loop {
+                // Grab notifier and register waiter BEFORE checking task state to eliminate
+                // Tokio Notify::notify_waiters() lost-wakeup races!
+                let notify_opt = self.notifiers.get(task_id).map(|n| n.clone());
+                let notified_fut = notify_opt.as_ref().map(|n| n.notified());
+                tokio::pin!(notified_fut);
+                if let Some(mut fut) = notified_fut.as_mut().as_pin_mut() {
+                    fut.as_mut().enable();
+                }
+
                 if let Some(entry) = self.tasks.get(task_id) {
                     if entry.state.is_terminal() {
                         return entry.clone();
@@ -222,7 +293,7 @@ impl SubAgentOrchestrator {
                     return missing_task(task_id);
                 }
 
-                let Some(notify) = self.notifiers.get(task_id).map(|n| n.clone()) else {
+                let Some(fut) = notified_fut.as_pin_mut() else {
                     return self
                         .tasks
                         .get(task_id)
@@ -238,7 +309,7 @@ impl SubAgentOrchestrator {
                             .map(|t| t.clone())
                             .unwrap_or_else(|| missing_task(task_id));
                     }
-                    _ = notify.notified() => {}
+                    _ = fut => {}
                 }
             }
         };
@@ -260,6 +331,13 @@ impl SubAgentOrchestrator {
             .collect()
     }
 
+    pub fn active_task_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .filter(|entry| !entry.value().state.is_terminal())
+            .count()
+    }
+
     /// Registers a synthetic completed task (used for testing `wait_tasks` orchestration).
     #[cfg(test)]
     pub(crate) fn insert_mock_task(&self, task: SubAgentTask) -> Arc<Notify> {
@@ -272,6 +350,9 @@ impl SubAgentOrchestrator {
 
 fn resolve_target(targets: &[CdpTargetInfo], query: &str) -> Option<CdpTargetInfo> {
     let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return None;
+    }
     targets
         .iter()
         .find(|t| t.target_id.to_lowercase() == q)

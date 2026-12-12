@@ -2,11 +2,18 @@ mod concurrency;
 mod safety;
 mod server;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::Result;
-use axum::routing::get;
-use axum::Router;
+use anyhow::{anyhow, Result};
+use axum::{
+    extract::{Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
 use clap::Parser;
 use cue_cdp_agent::{discover_targets, parse_ports_env};
 use cue_os_driver::create_os_driver;
@@ -19,8 +26,10 @@ use rmcp::{
     },
     ServiceExt,
 };
+use serde::Deserialize;
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 use crate::safety::SafetyGuard;
 use crate::server::CueMcpServer;
@@ -40,6 +49,19 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:8787")]
     bind: String,
 
+    /// Bearer token required for Streamable HTTP requests (also configurable via `CUE_HTTP_TOKEN`).
+    /// If omitted in HTTP mode without `--no-auth`, an ephemeral token is generated and printed to stderr.
+    #[arg(long, env = "CUE_HTTP_TOKEN")]
+    auth_token: Option<String>,
+
+    /// Explicitly allow binding HTTP to a non-loopback address (requires `--auth-token` / `CUE_HTTP_TOKEN`).
+    #[arg(long, env = "CUE_ALLOW_REMOTE")]
+    allow_remote: bool,
+
+    /// Disable Bearer auth on loopback-only HTTP binds (local development only; forbidden with `--allow-remote`).
+    #[arg(long, env = "CUE_HTTP_NO_AUTH")]
+    no_auth: bool,
+
     /// Scan local CDP ports and print discovered AI desktop targets as JSON, then exit.
     #[arg(long)]
     scan_cdp: bool,
@@ -57,6 +79,159 @@ struct Cli {
     print_mcp_config: bool,
 }
 
+#[derive(Clone)]
+struct HttpSecurityState {
+    expected_host_port: String,
+    expected_port: u16,
+    bearer_token: Option<String>,
+    allow_remote: bool,
+}
+
+fn is_allowed_loopback_host(host: &str, expected_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let allowed = [
+        format!("127.0.0.1:{expected_port}"),
+        format!("localhost:{expected_port}"),
+        format!("[::1]:{expected_port}"),
+        "127.0.0.1".into(),
+        "localhost".into(),
+        "[::1]".into(),
+    ];
+    allowed.iter().any(|a| a == &h)
+}
+
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    if matches!(o.as_str(), "tauri://localhost" | "https://tauri.localhost") {
+        return true;
+    }
+    let Some(rest) = o
+        .strip_prefix("http://")
+        .or_else(|| o.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host_only = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .map(|s| format!("{s}]"))
+            .unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn http_security_middleware(
+    State(sec): State<HttpSecurityState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // 1. Validate Host header on ALL routes (including /health) to block DNS rebinding
+    if !sec.allow_remote {
+        let host_ok = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|h| {
+                h.eq_ignore_ascii_case(&sec.expected_host_port)
+                    || is_allowed_loopback_host(h, sec.expected_port)
+            });
+        if !host_ok {
+            return (StatusCode::FORBIDDEN, "Forbidden: invalid Host header").into_response();
+        }
+    }
+
+    // 2. Validate Origin header when present to prevent cross-origin CSRF/DNS-rebinding attacks
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let origin_ok = origin
+            .to_str()
+            .ok()
+            .is_some_and(|o| sec.allow_remote || is_allowed_loopback_origin(o));
+        if !origin_ok {
+            return (StatusCode::FORBIDDEN, "Forbidden: untrusted Origin header").into_response();
+        }
+    }
+
+    // 3. Enforce Bearer authentication on all non-/health routes when enabled
+    if req.uri().path() != "/health" {
+        if let Some(ref expected) = sec.bearer_token {
+            let provided = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim);
+            match provided {
+                Some(tok) if constant_time_eq(tok, expected) => {}
+                _ => {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer realm=\"cue-mcp\"")],
+                        "Unauthorized: missing or invalid Bearer token",
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    next.run(req).await
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminKillRequest {
+    action: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn admin_kill_switch(
+    State(safety): State<SafetyGuard>,
+    Json(body): Json<AdminKillRequest>,
+) -> impl IntoResponse {
+    match body.action.trim().to_ascii_lowercase().as_str() {
+        "trigger" | "stop" | "abort" => {
+            let status = safety.trigger_kill(
+                body.reason
+                    .unwrap_or_else(|| "triggered via /admin/kill-switch".into()),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "kill_switch": status })),
+            )
+        }
+        "reset" | "resume" => {
+            let status = safety.reset_kill();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "kill_switch": status })),
+            )
+        }
+        "status" => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "kill_switch": safety.status() })),
+        ),
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("unsupported action `{other}`") })),
+        ),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Always write logs to stderr so stdout stays strictly clean for MCP JSON-RPC frames.
@@ -68,6 +243,12 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    // Always validate `--bind` syntax early so invalid addresses fail fast with a clear error.
+    let bind_addr: SocketAddr = cli
+        .bind
+        .parse()
+        .map_err(|e| anyhow!("invalid `--bind` address `{}`: {e}", cli.bind))?;
 
     if cli.scan_cdp {
         let ports = parse_ports_env();
@@ -140,7 +321,7 @@ async fn main() -> Result<()> {
     }
 
     let safety = SafetyGuard::with_default_gateway();
-    let mcp_server = CueMcpServer::new(os_driver, safety);
+    let mcp_server = CueMcpServer::new(os_driver, safety.clone());
 
     match cli.transport.to_lowercase().as_str() {
         "stdio" => {
@@ -149,20 +330,74 @@ async fn main() -> Result<()> {
             service.waiting().await?;
         }
         "http" | "streamable-http" => {
+            let is_loopback = bind_addr.ip().is_loopback();
+            if !is_loopback && !cli.allow_remote {
+                anyhow::bail!(
+                    "Refusing to bind Streamable HTTP to non-loopback address `{bind_addr}` without `--allow-remote` and `--auth-token` / `CUE_HTTP_TOKEN`."
+                );
+            }
+            if !is_loopback && cli.no_auth {
+                anyhow::bail!(
+                    "Refusing to disable authentication (`--no-auth`) on non-loopback address `{bind_addr}`."
+                );
+            }
+
+            let bearer_token = if cli.no_auth {
+                tracing::warn!(
+                    "Streamable HTTP Bearer authentication disabled via `--no-auth` (loopback only)."
+                );
+                None
+            } else if let Some(tok) = cli
+                .auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(tok.to_string())
+            } else if !is_loopback {
+                anyhow::bail!(
+                    "Non-loopback `--allow-remote` requires an explicit `--auth-token` or `CUE_HTTP_TOKEN`."
+                );
+            } else {
+                let generated = format!("cue_{}", Uuid::new_v4().simple());
+                tracing::warn!(
+                    token = %generated,
+                    "No CUE_HTTP_TOKEN configured; generated ephemeral Bearer token for this HTTP session. Pass `Authorization: Bearer {generated}` or set CUE_HTTP_TOKEN."
+                );
+                Some(generated)
+            };
+
             let server_for_factory = mcp_server.clone();
             let http_service = StreamableHttpService::new(
                 move || Ok(server_for_factory.clone()),
                 Arc::new(LocalSessionManager::default()),
                 StreamableHttpServerConfig::default(),
             );
+
+            let sec_state = HttpSecurityState {
+                expected_host_port: bind_addr.to_string(),
+                expected_port: bind_addr.port(),
+                bearer_token,
+                allow_remote: cli.allow_remote,
+            };
+
+            let admin_router = Router::new()
+                .route("/admin/kill-switch", post(admin_kill_switch))
+                .with_state(safety);
+
             let app = Router::new()
                 .route("/health", get(|| async { "ok" }))
-                .nest_service("/mcp", http_service);
+                .merge(admin_router)
+                .nest_service("/mcp", http_service)
+                .layer(middleware::from_fn_with_state(
+                    sec_state,
+                    http_security_middleware,
+                ));
 
-            let listener = tokio::net::TcpListener::bind(&cli.bind).await?;
+            let listener = tokio::net::TcpListener::bind(bind_addr).await?;
             tracing::info!(
-                bind = %cli.bind,
-                endpoint = %format!("http://{}/mcp", cli.bind),
+                bind = %bind_addr,
+                endpoint = %format!("http://{bind_addr}/mcp"),
                 "Starting computer-use-everythings MCP server (transport=streamable-http)"
             );
             axum::serve(listener, app).await?;

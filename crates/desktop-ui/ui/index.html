@@ -18,7 +18,9 @@
   </header>
 
   <main class="container">
-    <nav class="stepper">
+    <pre id="kill-output" class="console hidden" aria-live="assertive"></pre>
+
+    <nav class="stepper" aria-label="Setup Steps">
       <button class="step active" data-step="1">1. Permissions</button>
       <button class="step" data-step="2">2. Launch &amp; Scan CDP Apps</button>
       <button class="step" data-step="3">3. Write MCP Config</button>
@@ -27,11 +29,11 @@
     <section id="panel-1" class="card">
       <h2>Step 1 — Upfront Host Permission Preflight</h2>
       <p class="muted">Request Accessibility &amp; Screen Recording permissions right now so automation never gets interrupted mid-task. (L1 CDP tools work even before granting.)</p>
-      <div class="row" style="display:flex; gap:10px; flex-wrap:wrap;">
+      <div class="row row-actions">
         <button id="btn-request-perms" class="btn-primary">Request Permissions &amp; Open Settings</button>
         <button id="btn-check-perms" class="btn-secondary">Re-Check Status</button>
       </div>
-      <pre id="perm-output" class="console">Checking host permissions automatically...</pre>
+      <pre id="perm-output" class="console" aria-live="polite">Checking host permissions automatically...</pre>
     </section>
 
     <section id="panel-2" class="card hidden">
@@ -46,22 +48,22 @@
       <div class="row">
         <button id="btn-scan-cdp" class="btn-primary">Scan Active CDP Targets</button>
       </div>
-      <pre id="cdp-output" class="console">No scan run yet.</pre>
+      <pre id="cdp-output" class="console" aria-live="polite">No scan run yet.</pre>
     </section>
 
     <section id="panel-3" class="card hidden">
       <h2>Step 3 — One-Click MCP Configuration</h2>
       <p class="muted">Register <code>cue-mcp</code> in your Leader Agent's MCP configuration file.</p>
       <label class="field">
-        <span>Path to <code>cue-mcp</code> binary</span>
-        <input id="binary-path" type="text" value="./target/release/cue-mcp" />
+        <span>Absolute path to <code>cue-mcp</code> binary</span>
+        <input id="binary-path" type="text" placeholder="/abs/path/to/cue-mcp" />
       </label>
       <div class="grid">
         <button class="btn-primary config-btn" data-client="antigravity">Write Antigravity MCP Config</button>
         <button class="btn-primary config-btn" data-client="claude-desktop">Write Claude Desktop Config</button>
         <button class="btn-primary config-btn" data-client="cursor">Write Cursor MCP Config</button>
       </div>
-      <pre id="config-output" class="console">Select a client above to preview/write configuration.</pre>
+      <pre id="config-output" class="console" aria-live="polite">Select a client above to preview/write configuration.</pre>
     </section>
   </main>
 

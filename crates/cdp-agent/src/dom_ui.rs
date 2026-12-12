@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::input::{
@@ -7,9 +9,25 @@ use chromiumoxide::cdp::browser_protocol::input::{
 use chromiumoxide::Page;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::CdpTargetInfo;
+
+const CDP_DOM_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn with_cdp_timeout<T, Fut>(cancel: &CancellationToken, label: &str, fut: Fut) -> Result<T>
+where
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    tokio::select! {
+        _ = cancel.cancelled() => Err(anyhow!("operation cancelled by kill switch during {label}")),
+        res = timeout(CDP_DOM_TIMEOUT, fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow!("CDP `{label}` timed out after {}s", CDP_DOM_TIMEOUT.as_secs())),
+        },
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomRect {
@@ -76,9 +94,12 @@ pub async fn observe_cdp_dom(
         return Err(anyhow!("operation cancelled by kill switch"));
     }
 
-    let (mut browser, mut handler) = Browser::connect(&target.browser_ws_url)
-        .await
-        .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))?;
+    let (mut browser, mut handler) = with_cdp_timeout(&cancel, "Browser::connect", async {
+        Browser::connect(&target.browser_ws_url)
+            .await
+            .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))
+    })
+    .await?;
 
     let handler_task = tokio::spawn(async move {
         while let Some(ev) = handler.next().await {
@@ -88,7 +109,7 @@ pub async fn observe_cdp_dom(
         }
     });
 
-    let res = async {
+    let res = with_cdp_timeout(&cancel, "observe_cdp_dom", async {
         let _ = browser.fetch_targets().await;
         let mut pages = browser.pages().await.context("failed to list CDP pages")?;
         if pages.is_empty() {
@@ -105,7 +126,16 @@ pub async fn observe_cdp_dom(
             r#"(() => {{
                 const query = ({query_json}).trim().toLowerCase();
                 const limit = {limit};
-                const all = Array.from(document.querySelectorAll('*'));
+                // Collect elements across light DOM and open Shadow DOM roots
+                const all = [];
+                function collect(root) {{
+                    const nodes = root.querySelectorAll('*');
+                    for (const el of nodes) {{
+                        all.push(el);
+                        if (el.shadowRoot) collect(el.shadowRoot);
+                    }}
+                }}
+                collect(document);
                 const results = [];
                 let seq = 0;
 
@@ -209,7 +239,7 @@ pub async fn observe_cdp_dom(
             total_matched: parsed.total_matched,
             elements: parsed.elements,
         })
-    }
+    })
     .await;
 
     handler_task.abort();
@@ -227,9 +257,56 @@ pub async fn perform_cdp_action(
         return Err(anyhow!("operation cancelled by kill switch"));
     }
 
-    let (mut browser, mut handler) = Browser::connect(&target.browser_ws_url)
-        .await
-        .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))?;
+    // Validate action & required arguments BEFORE opening any CDP connection or mutating DOM!
+    let action = req.action.trim().to_lowercase();
+    match action.as_str() {
+        "new_tab" => {
+            if req
+                .input_text
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(anyhow!("`input_text` (URL) is required for new_tab"));
+            }
+        }
+        "press_key" => {
+            if req.key.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err(anyhow!("`key` is required for press_key"));
+            }
+        }
+        "type_text" => {
+            if req.input_text.is_none() {
+                return Err(anyhow!("`input_text` is required for type_text"));
+            }
+            if req.selector.is_none() && req.text_match.is_none() {
+                return Err(anyhow!(
+                    "`selector` or `text_match` is required for type_text"
+                ));
+            }
+        }
+        "click" | "double_click" | "right_click" | "hover" => {
+            if req.selector.is_none() && req.text_match.is_none() {
+                return Err(anyhow!(
+                    "`selector` or `text_match` is required for `{action}`"
+                ));
+            }
+        }
+        "scroll" => {}
+        other => {
+            return Err(anyhow!(
+                "unsupported cdp_action `{other}`; expected click, double_click, right_click, hover, type_text, press_key, scroll, or new_tab"
+            ));
+        }
+    }
+
+    let (mut browser, mut handler) = with_cdp_timeout(&cancel, "Browser::connect", async {
+        Browser::connect(&target.browser_ws_url)
+            .await
+            .with_context(|| format!("failed to connect to CDP at {}", target.browser_ws_url))
+    })
+    .await?;
 
     let handler_task = tokio::spawn(async move {
         while let Some(ev) = handler.next().await {
@@ -239,8 +316,7 @@ pub async fn perform_cdp_action(
         }
     });
 
-    let res = async {
-        let action = req.action.to_lowercase();
+    let res = with_cdp_timeout(&cancel, "perform_cdp_action", async {
 
         if action == "new_tab" {
             let url = req
@@ -347,10 +423,10 @@ pub async fn perform_cdp_action(
                 page.execute(InsertTextParams::new(text.to_string())).await?;
             }
             "scroll" => {
-                let dy = req.delta_y.unwrap_or(400.0);
+                let dy = req.delta_y.unwrap_or(400.0).clamp(-10_000.0, 10_000.0);
                 let sel_json = serde_json::to_string(&located.cue_selector)?;
                 let script = format!(
-                    "(() => {{ const el = document.querySelector({sel_json}); if (el) el.scrollBy(0, {dy}); return true; }})()"
+                    "(() => {{ const el = document.querySelector({sel_json}); if (el) {{ el.scrollBy(0, {dy}); el.removeAttribute('data-cue-last-target'); }} return true; }})()"
                 );
                 let _ = page.evaluate(script).await?;
             }
@@ -368,7 +444,7 @@ pub async fn perform_cdp_action(
             click_point: Some((located.x, located.y)),
             detail: "Dispatched silent background CDP input event (no OS focus/mouse hijack)".into(),
         })
-    }
+    })
     .await;
 
     handler_task.abort();
@@ -399,14 +475,38 @@ async fn locate_element(
             const textMatch = ({txt_json}).trim();
             const exact = {exact};
 
+            function collectAll(root, out) {{
+                for (const node of root.querySelectorAll('*')) {{
+                    out.push(node);
+                    if (node.shadowRoot) collectAll(node.shadowRoot, out);
+                }}
+            }}
+            function queryDeep(root, sel) {{
+                try {{
+                    const direct = root.querySelector(sel);
+                    if (direct) return direct;
+                }} catch (e) {{
+                    throw new Error('invalid CSS selector: ' + e.message);
+                }}
+                for (const node of root.querySelectorAll('*')) {{
+                    if (node.shadowRoot) {{
+                        const nested = queryDeep(node.shadowRoot, sel);
+                        if (nested) return nested;
+                    }}
+                }}
+                return null;
+            }}
+
             let el = null;
             if (selector) {{
-                el = document.querySelector(selector);
+                el = queryDeep(document, selector);
             }}
 
             if (!el && textMatch) {{
                 const needle = textMatch.toLowerCase();
-                const candidates = Array.from(document.querySelectorAll('*')).filter(node => {{
+                const allNodes = [];
+                collectAll(document, allNodes);
+                const candidates = allNodes.filter(node => {{
                     const tag = node.tagName.toLowerCase();
                     if (['script','style','svg','path','head','html','body'].includes(tag)) return false;
                     const rect = node.getBoundingClientRect();
@@ -438,6 +538,15 @@ async fn locate_element(
             }}
 
             if (!el) return JSON.stringify({{ found: false }});
+
+            // Clear any stale target marker before tagging the newly located element
+            const oldMarkers = [];
+            collectAll(document, oldMarkers);
+            for (const m of oldMarkers) {{
+                if (m.hasAttribute('data-cue-last-target')) {{
+                    m.removeAttribute('data-cue-last-target');
+                }}
+            }}
 
             el.scrollIntoView({{ block: 'center', inline: 'center' }});
             el.setAttribute('data-cue-last-target', '1');
@@ -521,5 +630,4 @@ fn select_page<'a>(pages: &'a [Page], target: &CdpTargetInfo) -> Option<&'a Page
     pages
         .iter()
         .find(|p| p.target_id().as_ref() == target.page_id)
-        .or_else(|| pages.first())
 }
